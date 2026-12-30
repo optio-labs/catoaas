@@ -102,8 +102,16 @@ Known limitations
 Contributing and security
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Do not post live government/customer data, credentials, vulnerability reports for active systems, or restricted material in public issues.
+
 License
 
-The OptioLabs-authored work is proposed for distribution under the Business Source License 1.1 (BUSL-1.1), with an Additional Use Grant permitting internal production use and excluding specified competing commercial offerings. Each covered version transitions to the Mozilla Public License 2.0 after four years, as specified in LICENSE. The license text, including its version-specific scope and grant, governs; third-party works retain their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The OptioLabs-authored work is proposed for distribution under the Business Source License 1.1 (BUSL-1.1), with an Additional Use Grant permitting internal production use and excluding specified competing commercial offerings. Each covered version transitions to the Mozilla Public License 2.0 after four years, as specified in LICENSE. The license text, including its version-specific scope and grant, governs; third-party works retain their own licenses. 
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Contact
+
+jay@optio-labs.com
+
 
 Copyright (c) 2026 OptioLabs LLC.
