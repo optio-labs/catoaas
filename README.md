@@ -15,7 +15,11 @@ The objective is to make authorization evidence a product of engineering and ope
         Figure 1. Unified execution. Distributed assurance. Separation of authority.
 
 Release status
+
+
 The Version 1 implementation is a Makefile-based lab reference, with an image version default of 1.4.0. It orchestrates established infrastructure, security and assessment tools. The current direction is:
+
+
 Generation	Implementation	Status
 V1	Makefile + Bash + Packer + Ansible + local/remote KVM/libvirt	Lab reference implementation
 V2	Go-based ato-cli + structured execution and evidence contracts	In development
@@ -38,8 +42,11 @@ flowchart TD
     I --> L["Mock eMASS integration (lab only)"]
 ```
 
+        Diagram 1.  cATO build and release Workflow
 
+        
 Before executing:
+
 - Configure an isolated libvirt network, DHCP/static addressing, DNS and a test inventory. Replace any site-specific settings in the Makefile and supporting files with your own sanitized values.
 - Provide independently managed SSH keys and Cosign signing credentials; never commit private keys, passphrases or live inventories. Review trusted public keys. Verify the ISO checksum against a trusted publisher.
 - Use an explicit disposable test asset, verify host identity, restrict management access and review each playbook's privileges and target scope.
