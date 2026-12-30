@@ -30,7 +30,9 @@ V3	AWS-hosted cATOaaS service, with governed workers and evidence APIs	Planned
 
 
 This is an independent OptioLabs engineering initiative, not an approved ATO, cATO, certification, government-accredited service, or endorsement by any government agency or defense company. Test only in a disposable, authorized lab. No production readiness, complete STIG compliance or reduction in incident recovery time is asserted.
-Architecture
+
+cATO Workflow Architecture
+
 ```mermaid
 flowchart TD
     A["Build base image: Packer / Rocky Linux 9"] --> B["Scan, SBOM, sign and package"]
