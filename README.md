@@ -12,6 +12,7 @@ The objective is to make authorization evidence a product of engineering and ope
 
 
 
+
 Unified execution. Distributed assurance. Separation of authority.
 Release status
 The Version 1 implementation is a Makefile-based lab reference, with an image version default of 1.4.0. It orchestrates established infrastructure, security and assessment tools. The current direction is:
