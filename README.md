@@ -8,6 +8,9 @@ cATOaaS is an evidence-driven engineering and continuous monitoring project for 
 
 The objective is to make authorization evidence a product of engineering and operations, not a documentation exercise performed after the fact. A security team should be able to inspect or independently reproduce relevant evidence without requiring the original developer to be present.
 
+<img width="1672" height="941" alt="OptioLabs cATOaaS Workflow Infographic" src="https://github.com/user-attachments/assets/1b5e6f88-3b84-472d-a155-9ef0346768b2" />
+
+
 Unified execution. Distributed assurance. Separation of authority.
 Release status
 The Version 1 implementation is a Makefile-based lab reference, with an image version default of 1.4.0. It orchestrates established infrastructure, security and assessment tools. The current direction is:
