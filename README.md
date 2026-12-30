@@ -52,18 +52,29 @@ Before executing:
 - Use an explicit disposable test asset, verify host identity, restrict management access and review each playbook's privileges and target scope.
 - Run serially until dependency ordering and concurrency controls are hardened. Separate private lab evidence from public code.
 Lab workflow
-From the root of a complete, sanitized checkout, inspect make help and the Makefile first. The following is an operator sequence, not a single unattended install command.
-make help
-make deps
-make ssh-keygen
-make image
-make lint
-make audit
-make -j1 release
-make audit-image
-make show-build
-Review actual scanner output and release artifacts before deployment. The release target creates a build UUID and packages the base QCOW2, image checksum, SBOM, SBOM signature, public verification key, malware-scan report and verification metadata.
 
+From the root of a complete, sanitized checkout, inspect make help and the Makefile first. The following is an operator sequence, not a single unattended install command.
+
+make help
+
+make deps
+
+make ssh-keygen
+
+make image
+
+make lint
+
+make audit
+
+make -j1 release
+
+make audit-image
+
+make show-build
+
+
+Review actual scanner output and release artifacts before deployment. The release target creates a build UUID and packages the base QCOW2, image checksum, SBOM, SBOM signature, public verification key, malware-scan report and verification metadata.
 
     
 The control map is an evidence inventory, not a determination of control satisfaction. File presence alone does not prove a scan succeeded or that a control is effective. The reference implementation includes provisional control mappings and must be reconciled to the applicable NIST catalog, assessment procedures, system boundary and authorization package. Review and preserve original evidence, failed tests and exceptions. The ISSO/ISSE and assessor retain independent review authority; only the designated authorizing official or delegated authority may make applicable authorization decisions.
@@ -72,14 +83,18 @@ The SBOM signature and image checksum are separate in Version 1. Verify both usi
 
 See [Evidence and assurance design](docs/EVIDENCE.md) and [roadmap](ROADMAP.md).
 Known limitations
+
 - The Makefile is lab orchestration, not a role-enforced audit CLI. Several recipes can mask failures through shell logging pipelines, so do not trust a success banner as an assessment conclusion.
 - The deployment workflow is destructive, and privileged scanning/hardening requires isolation and explicit scope. Review the available playbooks; independent read-only operation is a roadmap goal.
 - The release manifest and evidence files require stronger validation, signing and asset/run binding. Current scan targets are callable on demand, not a proven scheduler or autonomous remediation system.
 - eMASS upload uses a mock API only. Production connectivity, authorization boundary, access control, validated data contracts, and approval workflow are not implemented here.
 - V2 Go and V3 AWS are planned/in development, not released by this tag.
+  
 Contributing and security
+
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Do not post live government/customer data, credentials, vulnerability reports for active systems, or restricted material in public issues.
 License
+
 The OptioLabs-authored work is proposed for distribution under the Business Source License 1.1 (BUSL-1.1), with an Additional Use Grant permitting internal production use and excluding specified competing commercial offerings. Each covered version transitions to the Mozilla Public License 2.0 after four years, as specified in LICENSE. The license text, including its version-specific scope and grant, governs; third-party works retain their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Copyright (c) 2026 OptioLabs LLC.
