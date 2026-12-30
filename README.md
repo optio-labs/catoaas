@@ -21,9 +21,14 @@ The Version 1 implementation is a Makefile-based lab reference, with an image ve
 
 
 Generation	Implementation	Status
+
 V1	Makefile + Bash + Packer + Ansible + local/remote KVM/libvirt	Lab reference implementation
+
 V2	Go-based ato-cli + structured execution and evidence contracts	In development
+
 V3	AWS-hosted cATOaaS service, with governed workers and evidence APIs	Planned
+
+
 This is an independent OptioLabs engineering initiative, not an approved ATO, cATO, certification, government-accredited service, or endorsement by any government agency or defense company. Test only in a disposable, authorized lab. No production readiness, complete STIG compliance or reduction in incident recovery time is asserted.
 Architecture
 ```mermaid
