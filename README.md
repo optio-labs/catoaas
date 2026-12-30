@@ -57,47 +57,6 @@ make show-build
 Review actual scanner output and release artifacts before deployment. The release target creates a build UUID and packages the base QCOW2, image checksum, SBOM, SBOM signature, public verification key, malware-scan report and verification metadata.
 
 
-Destructive operation: the current make apply replaces an existing VM/domain and its disk. It also changes host networking/hosts settings. Never use it against an existing or valuable VM. Configure a unique disposable name, IP and MAC compatible with your isolated network, review the hardcoded defaults, and verify your target before running.
-# Example shape only: set LAB_* variables to approved test values first.
-# Do not run against an existing VM.
-make apply BUILD_HOST=localhost VM_NAME="$LAB_VM_NAME" VM_IP="$LAB_VM_IP" VM_MAC="$LAB_VM_MAC" VM_NETWORK="$LAB_VM_NETWORK"
-Run post-deploy targets only after reviewing the inventory; most current Ansible targets use the enclave inventory rather than a per-VM limit.
-make harden
-make verify
-make oscap
-make oscap-disa
-make test
-Deploy only the required day-2 service playbooks; test again after configuration. Refresh evidence on a review-approved schedule or after changes:
-make scan-all
-make stig-export
-make ato-bundle
-The mock eMASS workflow is optional. Configure the mock server only in the synthetic lab, replace its example endpoint and credentials with clearly isolated local configuration, and inspect the checklist payload before using emass-upload. Do not point it at any real eMASS system.
-Evidence and accountability
-Expected local output locations:
-artifacts/
-  .build-id
-  builds/
-    <build-uuid>/
-      logs/
-      audit/
-        build-manifest.json
-        deploy-manifest-<vm>.json
-        nist-control-map.json
-        scan-*.json
-        test-report-*.json
-        *.ckl / *.cklb
-    latest -> <build-uuid>
-releases/
-  rocky9-stig-<version>/
-    rocky9-stig.qcow2
-    rocky9-stig.qcow2.sha256
-    rocky9-stig-sbom.cdx.json
-    rocky9-stig-sbom.cdx.json.sig
-    cosign.pub
-    clamscan-report.txt
-    VERIFY.md
-    VERIFY.json
-
     
 The control map is an evidence inventory, not a determination of control satisfaction. File presence alone does not prove a scan succeeded or that a control is effective. The reference implementation includes provisional control mappings and must be reconciled to the applicable NIST catalog, assessment procedures, system boundary and authorization package. Review and preserve original evidence, failed tests and exceptions. The ISSO/ISSE and assessor retain independent review authority; only the designated authorizing official or delegated authority may make applicable authorization decisions.
 
