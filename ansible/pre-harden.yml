@@ -1,0 +1,100 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# pre-harden.yml — Protect admin access before STIG hardening
+#
+# Runs BEFORE the STIG role to ensure we don't get locked out.
+# Creates protected sudoers files that the STIG role won't touch.
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Pre-harden — protect admin access
+  hosts: enclave
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    admin_users:
+      - sancus
+
+  tasks:
+    - name: Verify SSH connectivity
+      ansible.builtin.ping:
+
+    - name: Verify sudo works
+      ansible.builtin.command: whoami
+      become: true
+      register: whoami
+      changed_when: false
+
+    - name: Confirm root access
+      ansible.builtin.assert:
+        that: whoami.stdout == "root"
+        fail_msg: "Cannot sudo to root — aborting before hardening"
+        success_msg: "Root access confirmed"
+
+    - name: Install EPEL repository
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      failed_when: false
+
+    - name: Install ClamAV (NIST SI-3)
+      ansible.builtin.dnf:
+        name:
+          - clamav
+          - clamav-update
+        state: present
+      failed_when: false
+
+    - name: Enable ClamAV freshclam service
+      ansible.builtin.systemd:
+        name: clamav-freshclam
+        enabled: true
+      failed_when: false
+
+    - name: Remove immutable flag if exists (allows update)
+      ansible.builtin.command: chattr -i /etc/sudoers.d/99-packer
+      changed_when: true
+      failed_when: false
+
+    - name: Protect packer sudoers (immutable — survives STIG role)
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/99-packer
+        content: "packer ALL=(ALL) NOPASSWD:ALL\n"
+        mode: "0440"
+        owner: root
+        group: root
+
+    - name: Set immutable flag on packer sudoers
+      ansible.builtin.command: chattr +i /etc/sudoers.d/99-packer
+      changed_when: true
+
+    # sancus is a guest user — no protected sudoers needed
+
+    - name: Ensure packer ECDSA key is in place (gemini build key)
+      ansible.posix.authorized_key:
+        user: packer
+        key: "{{ lookup('file', playbook_dir + '/../packer/packer_ecdsa.pub') }}"
+        state: present
+
+    - name: Ensure Neptune ECDSA key for packer (ops from neptune)
+      ansible.posix.authorized_key:
+        user: packer
+        key: "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBI7OHzKnTBFU3kKfFZprMyZfEeI0SnLRVSk271/tlSvT6zoBRIomM4DyM57NAkvPCCs4KcXyMMwjyRwN6pplssn4FFmiRozo508cBrtHQMWIBqBeJ1ZR8syysvlIGa7Dbw== neptune-ecdsa"
+        state: present
+
+    - name: Create Ansible remote tmp directory
+      ansible.builtin.file:
+        path: /var/tmp/.ansible/tmp
+        state: directory
+        mode: "0700"
+        owner: packer
+
+    - name: Pre-harden snapshot
+      ansible.builtin.debug:
+        msg: |
+          Pre-harden complete:
+            SSH: working
+            Sudo: NOPASSWD (immutable)
+            EPEL: installed
+            ClamAV: installed
+            Ready for STIG hardening

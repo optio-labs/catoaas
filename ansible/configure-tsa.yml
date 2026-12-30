@@ -1,0 +1,245 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-tsa.yml — Install TPM attestation service on TSA VM
+#
+# Usage:
+#   make configure-tsa
+#
+# Installs:
+#   - tpm2-tools (TPM 2.0 CLI utilities)
+#   - tpm2-abrmd (TPM access broker daemon)
+#   - tpm2-tss (TPM software stack)
+#   - Attestation verification scripts
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure TPM Attestation Service
+  hosts: tsa
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    tsa_home: /opt/tsa
+    tsa_log_dir: /var/log/tsa
+
+  tasks:
+    # ── DNS + Firewall ────────────────────────────────────────────
+
+    - name: Check if DNS is working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure network if needed
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Set DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - "firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent"
+            - "firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent"
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            timeout: 60
+
+    # ── Ansible tmp fix ───────────────────────────────────────────
+
+    - name: Fix Ansible tmp directory permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - /var/tmp/.ansible
+        - /var/tmp/.ansible/tmp
+
+    # ── TPM 2.0 Tools ────────────────────────────────────────────
+
+    - name: Install TPM 2.0 packages
+      ansible.builtin.dnf:
+        name:
+          - tpm2-tools
+          - tpm2-abrmd
+          - tpm2-tss
+        state: present
+
+    - name: Enable and start TPM access broker
+      ansible.builtin.systemd:
+        name: tpm2-abrmd
+        enabled: true
+        state: started
+
+    # ── Verify TPM device ─────────────────────────────────────────
+
+    - name: Check TPM device exists
+      ansible.builtin.stat:
+        path: /dev/tpm0
+      register: tpm_device
+
+    - name: Verify TPM device
+      ansible.builtin.assert:
+        that: tpm_device.stat.exists
+        fail_msg: "FAIL: /dev/tpm0 not found — vTPM not attached to this VM"
+        success_msg: "PASS: /dev/tpm0 present"
+
+    - name: Check TPM resource manager
+      ansible.builtin.stat:
+        path: /dev/tpmrm0
+      register: tpmrm_device
+
+    - name: Verify TPM resource manager
+      ansible.builtin.assert:
+        that: tpmrm_device.stat.exists
+        fail_msg: "FAIL: /dev/tpmrm0 not found"
+        success_msg: "PASS: /dev/tpmrm0 present"
+
+    # ── Read TPM PCR values (measured boot) ───────────────────────
+
+    - name: Read TPM PCR bank (measured boot values)
+      ansible.builtin.command: tpm2_pcrread sha256:0,1,2,3,4,5,6,7
+      register: pcr_values
+      changed_when: false
+
+    - name: Display PCR values
+      ansible.builtin.debug:
+        msg: "{{ pcr_values.stdout_lines }}"
+
+    - name: Verify PCRs are populated (boot was measured)
+      ansible.builtin.assert:
+        that: >-
+          '0x0000000000000000000000000000000000000000000000000000000000000000'
+          not in pcr_values.stdout
+        fail_msg: "FAIL: PCR values are all zeros — boot was not measured"
+        success_msg: "PASS: PCR values populated — measured boot active"
+
+    # ── TSA directories + scripts ─────────────────────────────────
+
+    - name: Create TSA directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - "{{ tsa_home }}"
+        - "{{ tsa_home }}/bin"
+        - "{{ tsa_home }}/quotes"
+        - "{{ tsa_log_dir }}"
+
+    - name: Create TPM attestation script
+      ansible.builtin.copy:
+        dest: "{{ tsa_home }}/bin/attest.sh"
+        mode: "0750"
+        content: |
+          #!/bin/bash
+          # TPM Attestation — generate a signed quote of PCR values
+          # Usage: attest.sh [output-dir]
+          set -euo pipefail
+
+          OUTPUT_DIR="${1:-{{ tsa_home }}/quotes}"
+          TIMESTAMP=$(date -u +%Y%m%d-%H%M%S)
+          HOSTNAME=$(hostname)
+          QUOTE_DIR="${OUTPUT_DIR}/${HOSTNAME}-${TIMESTAMP}"
+
+          mkdir -p "${QUOTE_DIR}"
+
+          echo "=== TPM Attestation: ${HOSTNAME} at ${TIMESTAMP} ==="
+
+          # Read all PCR banks
+          tpm2_pcrread sha256 > "${QUOTE_DIR}/pcr-sha256.txt" 2>&1
+          echo "PCR values saved"
+
+          # Get TPM properties
+          tpm2_getcap properties-fixed > "${QUOTE_DIR}/tpm-properties.txt" 2>&1
+          echo "TPM properties saved"
+
+          # Generate attestation JSON
+          cat > "${QUOTE_DIR}/attestation.json" << EOF
+          {
+            "type": "tpm-attestation",
+            "hostname": "${HOSTNAME}",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "tpm_device": "/dev/tpm0",
+            "tpm_rm": "/dev/tpmrm0",
+            "pcr_file": "pcr-sha256.txt",
+            "properties_file": "tpm-properties.txt"
+          }
+          EOF
+
+          echo "Attestation saved to: ${QUOTE_DIR}/"
+          ls -la "${QUOTE_DIR}/"
+
+    - name: Create TPM verify script
+      ansible.builtin.copy:
+        dest: "{{ tsa_home }}/bin/verify-host.sh"
+        mode: "0750"
+        content: |
+          #!/bin/bash
+          # Verify a remote host's TPM attestation
+          # Usage: verify-host.sh <host-ip> <ssh-key>
+          set -euo pipefail
+
+          HOST="${1:?Usage: verify-host.sh <host-ip> <ssh-key>}"
+          KEY="${2:?Usage: verify-host.sh <host-ip> <ssh-key>}"
+          TIMESTAMP=$(date -u +%Y%m%d-%H%M%S)
+
+          echo "=== Verifying TPM attestation for ${HOST} ==="
+
+          # Remote PCR read
+          ssh -i "${KEY}" -o StrictHostKeyChecking=accept-new packer@${HOST} \
+            'tpm2_pcrread sha256:0,1,2,3,4,5,6,7' 2>/dev/null
+
+          echo ""
+          echo "Verification complete for ${HOST} at ${TIMESTAMP}"
+
+    # ── Firewall ──────────────────────────────────────────────────
+
+    - name: Allow SSH through firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── Summary ───────────────────────────────────────────────────
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          TPM Attestation Service configured:
+            TPM Device:  /dev/tpm0
+            TPM RM:      /dev/tpmrm0
+            PCR Status:  populated (measured boot active)
+            Tools:       tpm2-tools, tpm2-abrmd
+            Scripts:     {{ tsa_home }}/bin/attest.sh
+                         {{ tsa_home }}/bin/verify-host.sh
+            Quotes:      {{ tsa_home }}/quotes/
+            Log:         {{ tsa_log_dir }}/
+
+          Usage:
+            {{ tsa_home }}/bin/attest.sh                    — generate local attestation
+            {{ tsa_home }}/bin/verify-host.sh <ip> <key>   — verify remote host TPM

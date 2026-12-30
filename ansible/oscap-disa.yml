@@ -1,0 +1,125 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# oscap-disa.yml — Run official DISA XCCDF STIG scan on enclave VMs
+#
+# Usage:
+#   make oscap-disa    Scan all VMs with DISA RHEL 9 STIG V2R10
+#
+# This uses the official DISA XCCDF from DoD Cyber Exchange,
+# not the community scap-security-guide baseline.
+#
+# NIST SP 800-137: Quarterly DISA STIG scan for cATO
+# ═══════════════════════════════════════════════════════════════════
+
+- name: DISA STIG XCCDF scan
+  hosts: "{{ target_hosts | default('enclave') }}"
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    disa_xccdf_src: "{{ playbook_dir }}/../stigs/U_RHEL_9_V2R10_Manual_STIG/U_RHEL_9_STIG_V2R10_Manual-xccdf.xml"
+    disa_xccdf_dest: /var/tmp/U_RHEL_9_STIG_V2R10_Manual-xccdf.xml
+    disa_profile: xccdf_mil.disa.stig_profile_MAC-3_Sensitive
+    scan_output: /var/tmp/disa-scan-results
+
+  tasks:
+    - name: Create scan output directory
+      ansible.builtin.file:
+        path: "{{ scan_output }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy DISA XCCDF to target VM
+      ansible.builtin.copy:
+        src: "{{ disa_xccdf_src }}"
+        dest: "{{ disa_xccdf_dest }}"
+        mode: "0644"
+
+    - name: Verify OpenSCAP is installed
+      ansible.builtin.command: oscap --version
+      register: oscap_version
+      changed_when: false
+
+    - name: Display scan info
+      ansible.builtin.debug:
+        msg: |
+          DISA STIG scan starting:
+            Host:    {{ inventory_hostname }}
+            XCCDF:   U_RHEL_9_STIG_V2R10_Manual-xccdf.xml
+            Profile: {{ disa_profile }}
+            Scanner: {{ oscap_version.stdout_lines[0] }}
+
+    - name: Run DISA XCCDF scan
+      ansible.builtin.shell: |
+        oscap xccdf eval \
+          --profile {{ disa_profile }} \
+          --results {{ scan_output }}/disa-stig-results.xml \
+          --report {{ scan_output }}/disa-stig-report.html \
+          {{ disa_xccdf_dest }} 2>&1; true
+      changed_when: false
+
+    - name: Generate DISA scan JSON summary
+      ansible.builtin.shell: |
+        PASS=$(grep -c 'result.*pass' {{ scan_output }}/disa-stig-results.xml 2>/dev/null || echo 0)
+        FAIL=$(grep -c 'result.*fail' {{ scan_output }}/disa-stig-results.xml 2>/dev/null || echo 0)
+        NOTCHECK=$(grep -c 'result.*notchecked' {{ scan_output }}/disa-stig-results.xml 2>/dev/null || echo 0)
+        ERROR=$(grep -c 'result.*error' {{ scan_output }}/disa-stig-results.xml 2>/dev/null || echo 0)
+        TOTAL=$((PASS + FAIL + NOTCHECK + ERROR))
+        if [ $((PASS + FAIL)) -gt 0 ]; then
+          SCORE=$(echo "scale=1; $PASS * 100 / ($PASS + $FAIL)" | bc 2>/dev/null || echo "0")
+        else
+          SCORE="0"
+        fi
+        cat > {{ scan_output }}/disa-stig-summary.json << EOF
+        {
+          "type": "disa-stig-scan",
+          "nist_controls": ["CM-6", "SI-2", "CA-7"],
+          "hostname": "$(hostname)",
+          "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+          "tool": "OpenSCAP",
+          "xccdf": "U_RHEL_9_STIG_V2R10_Manual-xccdf.xml",
+          "profile": "{{ disa_profile }}",
+          "stig_version": "V2R10",
+          "results": {
+            "pass": $PASS,
+            "fail": $FAIL,
+            "notchecked": $NOTCHECK,
+            "error": $ERROR,
+            "total": $TOTAL,
+            "score_pct": $SCORE
+          }
+        }
+        EOF
+      changed_when: false
+
+    - name: Display score
+      ansible.builtin.shell: cat {{ scan_output }}/disa-stig-summary.json
+      register: disa_summary
+      changed_when: false
+
+    - name: Show results
+      ansible.builtin.debug:
+        msg: "{{ disa_summary.stdout }}"
+
+    - name: Fetch DISA scan results
+      ansible.builtin.fetch:
+        src: "{{ scan_output }}/{{ item }}"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/disa-{{ inventory_hostname }}-{{ item }}"
+        flat: true
+      loop:
+        - disa-stig-results.xml
+        - disa-stig-report.html
+        - disa-stig-summary.json
+
+    - name: Clean up XCCDF from target
+      ansible.builtin.file:
+        path: "{{ disa_xccdf_dest }}"
+        state: absent
+
+    - name: Scan complete
+      ansible.builtin.debug:
+        msg: |
+          DISA STIG {{ inventory_hostname }} scan complete:
+            Results: disa-{{ inventory_hostname }}-disa-stig-results.xml
+            Report:  disa-{{ inventory_hostname }}-disa-stig-report.html
+            Summary: disa-{{ inventory_hostname }}-disa-stig-summary.json

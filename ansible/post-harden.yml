@@ -1,0 +1,126 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# post-harden.yml — Restore access + verify after STIG hardening
+#
+# Runs AFTER the STIG role to fix anything it broke.
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Post-harden — restore access and verify
+  hosts: enclave
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    ansible_become_pass: "{{ vault_become_pass | default(omit) }}"
+
+  tasks:
+    # ── Restore firewall zone (STIG resets to drop) ─────────────
+
+    - name: Get active NIC
+      ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+      register: nic_device
+      changed_when: false
+
+    - name: Move NIC from drop to public zone
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - firewall-cmd --set-default-zone=public
+        - "firewall-cmd --zone=public --change-interface={{ nic_device.stdout }} --permanent"
+        - "firewall-cmd --zone=drop --remove-interface={{ nic_device.stdout }} --permanent"
+        - firewall-cmd --reload
+      changed_when: true
+      failed_when: false
+
+    - name: Allow SSH through firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        zone: public
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── Restore SSH access ────────────────────────────────────────
+
+    - name: Ensure SSH allows pubkey auth
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^#?PubkeyAuthentication"
+        line: "PubkeyAuthentication yes"
+      notify: Restart sshd
+
+    - name: Ensure sancus SSH key is intact
+      ansible.posix.authorized_key:
+        user: sancus
+        key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBHaeSkdU3Nk+L7zwaE5kn82lW3EWseYVVcK832LefTM jay.mayers@optio.services"
+        state: present
+
+    - name: Ensure SSH allows wheel group
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^#?AllowGroups"
+        line: "AllowGroups wheel"
+      notify: Restart sshd
+
+    # ── Verify sudo still works ───────────────────────────────────
+
+    - name: Verify packer sudoers is still immutable
+      ansible.builtin.command: lsattr /etc/sudoers.d/99-packer
+      register: packer_attrs
+      changed_when: false
+
+    - name: Confirm immutable survived STIG
+      ansible.builtin.assert:
+        that: "'i' in packer_attrs.stdout"
+        success_msg: "NOPASSWD sudo survived STIG hardening"
+        fail_msg: "WARNING: STIG role removed packer sudoers despite immutable flag"
+
+    # ── Ensure firewalld allows SSH ───────────────────────────────
+
+    - name: Allow SSH through firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── OpenSCAP compliance scan ──────────────────────────────────
+
+    - name: Run OpenSCAP STIG scan
+      ansible.builtin.shell: |
+        oscap xccdf eval \
+          --profile xccdf_org.ssgproject.content_profile_stig \
+          --results /var/tmp/stig-results.xml \
+          --report /var/tmp/stig-report.html \
+          /usr/share/xml/scap/ssg/content/ssg-rl9-ds.xml || true
+      changed_when: false
+
+    - name: Fetch STIG report
+      ansible.builtin.fetch:
+        src: /var/tmp/stig-report.html
+        dest: "{{ playbook_dir }}/../artifacts/audit/stig-report-{{ inventory_hostname }}.html"
+        flat: true
+
+    - name: Fetch STIG results
+      ansible.builtin.fetch:
+        src: /var/tmp/stig-results.xml
+        dest: "{{ playbook_dir }}/../artifacts/audit/stig-results-{{ inventory_hostname }}.xml"
+        flat: true
+
+    # ── Summary ───────────────────────────────────────────────────
+
+    - name: Post-harden summary
+      ansible.builtin.debug:
+        msg: |
+          Post-harden complete:
+            SSH: pubkey + wheel group allowed
+            Sudo: NOPASSWD intact (immutable)
+            Firewall: SSH allowed
+            OpenSCAP: report saved to artifacts/audit/
+
+          Next: make verify
+
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.systemd:
+        name: sshd
+        state: restarted

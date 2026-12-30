@@ -1,0 +1,13 @@
+---
+# Ansible Galaxy requirements for IaC pipeline
+# Install: ansible-galaxy install -r requirements.yml
+
+roles:
+  - name: ansible-lockdown.rhel9_stig
+    version: "2.9.1"
+
+collections:
+  - name: community.general
+  - name: ansible.posix
+  - name: community.libvirt
+  - name: community.postgresql

@@ -1,0 +1,226 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-emass.yml — Mock eMASS API Server
+#
+# Usage:
+#   make configure-emass
+#
+# Installs:
+#   - Go compiler
+#   - Mock eMASS API (Go binary)
+#   - Dashboard at http://emass:8080/
+#
+# Tests CKL/CKLB uploads from ATO pipeline
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure Mock eMASS API Server
+  hosts: emass
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    emass_home: /opt/emass
+    emass_port: 8080
+    go_version: "1.22.4"
+    emass_src: "{{ playbook_dir }}/../programs/emass-mock"
+
+  tasks:
+    # ── DNS + Firewall ────────────────────────────────────────────
+
+    - name: Check if DNS is working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure network if needed
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Set DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - "firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent"
+            - "firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent"
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            timeout: 60
+
+    # ── Ansible tmp fix ───────────────────────────────────────────
+
+    - name: Fix Ansible tmp directory permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - /var/tmp/.ansible
+        - /var/tmp/.ansible/tmp
+
+    # ── Install Go ────────────────────────────────────────────────
+
+    - name: Check if Go is installed
+      ansible.builtin.command: /usr/local/go/bin/go version
+      register: go_installed
+      changed_when: false
+      failed_when: false
+
+    - name: Install Go
+      when: go_installed.rc != 0
+      block:
+        - name: Install tar
+          ansible.builtin.dnf:
+            name: tar
+            state: present
+
+        - name: Download Go
+          ansible.builtin.get_url:
+            url: "https://go.dev/dl/go{{ go_version }}.linux-amd64.tar.gz"
+            dest: "/tmp/go{{ go_version }}.tar.gz"
+            mode: "0644"
+
+        - name: Extract Go
+          ansible.builtin.unarchive:
+            src: "/tmp/go{{ go_version }}.tar.gz"
+            dest: /usr/local/
+            remote_src: true
+
+        - name: Clean up
+          ansible.builtin.file:
+            path: "/tmp/go{{ go_version }}.tar.gz"
+            state: absent
+
+    # ── Create eMASS directories ──────────────────────────────────
+
+    - name: Create eMASS directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ emass_home }}"
+        - "{{ emass_home }}/src"
+        - "{{ emass_home }}/uploads"
+        - "{{ emass_home }}/ingested"
+        - "{{ emass_home }}/rejected"
+
+    # ── Copy and build eMASS mock ─────────────────────────────────
+
+    - name: Copy Go source
+      ansible.builtin.copy:
+        src: "{{ emass_src }}/"
+        dest: "{{ emass_home }}/src/"
+        mode: "0644"
+
+    - name: Build eMASS mock binary
+      ansible.builtin.command: /usr/local/go/bin/go build -o {{ emass_home }}/emass-mock ./cmd/
+      args:
+        chdir: "{{ emass_home }}/src"
+      environment:
+        GOPATH: "{{ emass_home }}/go"
+        GOCACHE: "{{ emass_home }}/go/cache"
+
+    # ── Systemd service ───────────────────────────────────────────
+
+    - name: Create eMASS systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/emass-mock.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=eMASS Mock API Server
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          ExecStart={{ emass_home }}/emass-mock
+          Environment=EMASS_PORT={{ emass_port }}
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart emass
+
+    - name: Enable and start eMASS mock
+      ansible.builtin.systemd:
+        name: emass-mock
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ── Firewall ──────────────────────────────────────────────────
+
+    - name: Allow eMASS port
+      ansible.posix.firewalld:
+        port: "{{ emass_port }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Allow SSH
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── Verify ────────────────────────────────────────────────────
+
+    - name: Wait for eMASS to start
+      ansible.builtin.wait_for:
+        port: "{{ emass_port }}"
+        delay: 5
+        timeout: 30
+
+    - name: Check health
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ emass_port }}/health"
+        return_content: true
+      register: emass_health
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          eMASS Mock API Server configured:
+            Dashboard: http://192.168.123.66:{{ emass_port }}/
+            API:       http://192.168.123.66:{{ emass_port }}/api/
+            Health:    {{ emass_health.json.status }}
+            Go:        {{ go_installed.stdout | default('freshly installed') }}
+
+          Test upload from ATO:
+            curl -X POST http://emass:8080/api/systems/35/device-scan-results \
+              -H "api-key: test" -H "user-uid: 1234567890" \
+              -F "filename=@openbao.cklb" \
+              "?isBaseline=false"
+
+  handlers:
+    - name: Restart emass
+      ansible.builtin.systemd:
+        name: emass-mock
+        state: restarted
+        daemon_reload: true

@@ -1,0 +1,356 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-sso.yml — Install and configure Keycloak on SSO VM
+#
+# Usage:
+#   make configure-sso
+#
+# Installs Red Hat build of Keycloak (upstream) with:
+#   - PostgreSQL database backend
+#   - HTTPS listener (self-signed initially, bao PKI later)
+#   - FreeIPA LDAP user federation
+#   - X.509 browser flow for CAC/PIV (future)
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure Keycloak SSO
+  hosts: sso
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    keycloak_version: "26.0.7"
+    keycloak_home: /opt/keycloak
+    keycloak_user: keycloak
+    keycloak_group: keycloak
+    keycloak_http_port: 8080
+    keycloak_https_port: 8443
+    keycloak_admin_user: admin
+    keycloak_db_vendor: postgres
+    keycloak_db_name: keycloak
+    keycloak_db_user: keycloak
+
+  tasks:
+    # ── DNS ───────────────────────────────────────────────────────
+
+    - name: Check if DNS is working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure DNS if needed
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Set DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - "firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent"
+            - "firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent"
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            timeout: 60
+
+    # ── Java ──────────────────────────────────────────────────────
+
+    - name: Install Java 17 (Keycloak requirement)
+      ansible.builtin.dnf:
+        name:
+          - java-17-openjdk-headless
+        state: present
+
+    # ── PostgreSQL ────────────────────────────────────────────────
+
+    - name: Fix Ansible tmp directory permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - /var/tmp/.ansible
+        - /var/tmp/.ansible/tmp
+
+    - name: Install PostgreSQL and Python adapter
+      ansible.builtin.dnf:
+        name:
+          - postgresql-server
+          - postgresql
+          - python3-psycopg2
+        state: present
+
+    - name: Check if PostgreSQL is initialized
+      ansible.builtin.stat:
+        path: /var/lib/pgsql/data/pg_hba.conf
+      register: pg_data
+
+    - name: Initialize PostgreSQL
+      ansible.builtin.command: postgresql-setup --initdb
+      when: not pg_data.stat.exists
+
+    - name: Enable and start PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+
+    # Configure auth BEFORE creating users so passwords are stored correctly
+    - name: Set PostgreSQL password encryption to scram-sha-256
+      ansible.builtin.lineinfile:
+        path: /var/lib/pgsql/data/postgresql.conf
+        regexp: '^#?password_encryption'
+        line: "password_encryption = 'scram-sha-256'"
+
+    - name: Set PostgreSQL to use scram-sha-256 auth for all local connections
+      ansible.builtin.replace:
+        path: /var/lib/pgsql/data/pg_hba.conf
+        regexp: '(\bident\b)'
+        replace: 'scram-sha-256'
+
+    - name: Restart PostgreSQL to apply auth changes
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    # Now create users with scram-sha-256 password encoding
+    - name: Create Keycloak database
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ keycloak_db_name }}"
+        state: present
+
+    - name: Create Keycloak database user (scram-sha-256)
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ keycloak_db_user }}"
+        password: "keycloak-db-pass"
+        encrypted: true
+        state: present
+
+    - name: Grant Keycloak user all privileges on database
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ keycloak_db_name }}"
+        objs: "{{ keycloak_db_name }}"
+        roles: "{{ keycloak_db_user }}"
+        type: database
+        privs: ALL
+        state: present
+
+    # ── Keycloak Install ──────────────────────────────────────────
+
+    - name: Check if Keycloak is installed
+      ansible.builtin.stat:
+        path: "{{ keycloak_home }}/bin/kc.sh"
+      register: kc_installed
+
+    - name: Install Keycloak
+      when: not kc_installed.stat.exists
+      block:
+        - name: Create keycloak user
+          ansible.builtin.user:
+            name: "{{ keycloak_user }}"
+            system: true
+            home: "{{ keycloak_home }}"
+            shell: /sbin/nologin
+
+        - name: Install tar and gzip (needed for extraction)
+          ansible.builtin.dnf:
+            name:
+              - tar
+              - gzip
+            state: present
+
+        - name: Download Keycloak
+          ansible.builtin.get_url:
+            url: "https://github.com/keycloak/keycloak/releases/download/{{ keycloak_version }}/keycloak-{{ keycloak_version }}.tar.gz"
+            dest: "/tmp/keycloak-{{ keycloak_version }}.tar.gz"
+            mode: "0644"
+
+        - name: Extract Keycloak
+          ansible.builtin.unarchive:
+            src: "/tmp/keycloak-{{ keycloak_version }}.tar.gz"
+            dest: /opt/
+            remote_src: true
+
+        - name: Check if Keycloak is already extracted
+          ansible.builtin.stat:
+            path: "{{ keycloak_home }}/bin/kc.sh"
+          register: kc_home_check
+
+        - name: Remove empty keycloak home if exists
+          ansible.builtin.file:
+            path: "{{ keycloak_home }}"
+            state: absent
+          when: not kc_home_check.stat.exists
+
+        - name: Move to keycloak_home
+          ansible.builtin.command: "mv /opt/keycloak-{{ keycloak_version }} {{ keycloak_home }}"
+          when: not kc_home_check.stat.exists
+
+        - name: Ensure conf directory exists
+          ansible.builtin.file:
+            path: "{{ keycloak_home }}/conf"
+            state: directory
+            owner: "{{ keycloak_user }}"
+            group: "{{ keycloak_group }}"
+            mode: "0750"
+
+        - name: Set ownership
+          ansible.builtin.file:
+            path: "{{ keycloak_home }}"
+            owner: "{{ keycloak_user }}"
+            group: "{{ keycloak_group }}"
+            recurse: true
+
+        - name: Clean up tarball
+          ansible.builtin.file:
+            path: "/tmp/keycloak-{{ keycloak_version }}.tar.gz"
+            state: absent
+
+    # ── Keycloak Configuration ────────────────────────────────────
+
+    - name: Configure Keycloak
+      ansible.builtin.copy:
+        dest: "{{ keycloak_home }}/conf/keycloak.conf"
+        owner: "{{ keycloak_user }}"
+        group: "{{ keycloak_group }}"
+        mode: "0640"
+        content: |
+          # Database
+          db=postgres
+          db-url-host=localhost
+          db-url-database={{ keycloak_db_name }}
+          db-username={{ keycloak_db_user }}
+          db-password=keycloak-db-pass
+
+          # HTTP (dev mode — TLS added later via bao PKI)
+          http-enabled=true
+          http-port={{ keycloak_http_port }}
+          hostname-strict=false
+
+          # Proxy (if behind reverse proxy later)
+          proxy-headers=xforwarded
+      notify: Restart keycloak
+
+    # ── Keycloak Systemd Service ──────────────────────────────────
+
+    - name: Create Keycloak systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/keycloak.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Keycloak Identity Provider
+          After=network-online.target postgresql.service
+          Wants=network-online.target
+          Requires=postgresql.service
+
+          [Service]
+          Type=simple
+          User={{ keycloak_user }}
+          Group={{ keycloak_group }}
+          Environment=KEYCLOAK_ADMIN={{ keycloak_admin_user }}
+          Environment=KEYCLOAK_ADMIN_PASSWORD=admin-change-me
+          ExecStart={{ keycloak_home }}/bin/kc.sh start-dev
+          Restart=on-failure
+          RestartSec=10
+          LimitNOFILE=65536
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart keycloak
+
+    - name: Build Keycloak (first run only)
+      ansible.builtin.command: "{{ keycloak_home }}/bin/kc.sh build"
+      become_user: "{{ keycloak_user }}"
+      args:
+        creates: "{{ keycloak_home }}/lib/quarkus/.quarkus-prod-config.stamp"
+
+    - name: Enable and start Keycloak
+      ansible.builtin.systemd:
+        name: keycloak
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ── Firewall ──────────────────────────────────────────────────
+
+    - name: Allow Keycloak ports
+      ansible.posix.firewalld:
+        port: "{{ item }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - "{{ keycloak_http_port }}"
+        - "{{ keycloak_https_port }}"
+
+    # ── Verify ────────────────────────────────────────────────────
+
+    - name: Wait for Keycloak to start (first boot takes ~2 min)
+      ansible.builtin.wait_for:
+        port: "{{ keycloak_http_port }}"
+        delay: 15
+        timeout: 180
+
+    - name: Check Keycloak is responding
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ keycloak_http_port }}/admin/"
+        status_code: [200, 302, 303]
+      register: kc_health
+      retries: 5
+      delay: 10
+      until: kc_health.status in [200, 302, 303]
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          Keycloak installed and running:
+            Version:  {{ keycloak_version }}
+            URL:      http://{{ ansible_default_ipv4.address | default('192.168.123.62') }}:{{ keycloak_http_port }}
+            Admin:    {{ keycloak_admin_user }} / admin-change-me (CHANGE THIS)
+            Database: PostgreSQL ({{ keycloak_db_name }})
+            Status:   UP (HTTP {{ kc_health.status }})
+
+          Next steps:
+            1. Change admin password
+            2. Create realm for optio-labs
+            3. Configure LDAP user federation to idm (FreeIPA)
+            4. Add X.509 browser flow for CAC/PIV
+            5. Configure OIDC client for OpenBao
+
+  handlers:
+    - name: Restart postgresql
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    - name: Restart keycloak
+      ansible.builtin.systemd:
+        name: keycloak
+        state: restarted
+        daemon_reload: true

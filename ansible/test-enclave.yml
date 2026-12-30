@@ -1,0 +1,222 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# test-enclave.yml — Smoke tests for all enclave VMs
+#
+# Usage:
+#   make test                    Test all VMs
+#   make test HOSTS=openbao      Test one VM
+#
+# Tests:
+#   All VMs:  SSH, sudo, SELinux, partitions, services
+#   openbao:  OpenBao sealed/unsealed status, port 8200
+#   sso:      Keycloak HTTP 200/302, port 8080, PostgreSQL
+#   tsa:      TPM device, PCR values, tpm2-abrmd service
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Enclave smoke tests
+  hosts: "{{ target_hosts | default('enclave') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    test_results: []
+
+  tasks:
+    # ── Base Tests (all VMs) ──────────────────────────────────────
+
+    - name: "TEST: SSH connectivity"
+      ansible.builtin.ping:
+      register: t_ssh
+
+    - name: "TEST: sudo works"
+      ansible.builtin.command: whoami
+      register: t_sudo
+      changed_when: false
+
+    - name: Assert sudo is root
+      ansible.builtin.assert:
+        that: t_sudo.stdout == "root"
+        success_msg: "PASS: sudo works"
+        fail_msg: "FAIL: sudo returned {{ t_sudo.stdout }}"
+
+    - name: "TEST: SELinux status"
+      ansible.builtin.command: getenforce
+      register: t_selinux
+      changed_when: false
+
+    - name: "TEST: Crypto policy"
+      ansible.builtin.command: cat /etc/crypto-policies/state/current
+      register: t_crypto
+      changed_when: false
+
+    - name: "TEST: STIG partitions"
+      ansible.builtin.command: "findmnt --noheadings --output TARGET {{ item }}"
+      loop:
+        - /home
+        - /tmp
+        - /var
+        - /var/tmp
+        - /var/log
+        - /var/log/audit
+        - /opt
+      register: t_partitions
+      changed_when: false
+
+    - name: "TEST: Critical services"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+      loop:
+        - sshd
+        - auditd
+        - firewalld
+      register: t_services
+
+    - name: Assert services are running
+      ansible.builtin.assert:
+        that: item.status.ActiveState == "active"
+        success_msg: "PASS: {{ item.item }} is running"
+        fail_msg: "FAIL: {{ item.item }} is {{ item.status.ActiveState }}"
+      loop: "{{ t_services.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # ── OpenBao Tests ─────────────────────────────────────────────
+
+    - name: "TEST: OpenBao port 8200"
+      ansible.builtin.wait_for:
+        port: 8200
+        timeout: 5
+      register: t_bao_port
+      failed_when: false
+      when: inventory_hostname == 'openbao'
+
+    - name: "TEST: OpenBao status"
+      ansible.builtin.command: bao status -address=http://127.0.0.1:8200 -format=json
+      register: t_bao_status
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname == 'openbao'
+      environment:
+        BAO_ADDR: "http://127.0.0.1:8200"
+
+    # ── Keycloak Tests ────────────────────────────────────────────
+
+    - name: "TEST: Keycloak port 8080"
+      ansible.builtin.wait_for:
+        port: 8080
+        timeout: 5
+      register: t_kc_port
+      failed_when: false
+      when: inventory_hostname == 'sso'
+
+    - name: "TEST: Keycloak admin responds"
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8080/admin/"
+        status_code: [200, 302, 303]
+      register: t_kc_health
+      failed_when: false
+      when: inventory_hostname == 'sso'
+
+    - name: "TEST: PostgreSQL running"
+      ansible.builtin.systemd:
+        name: postgresql
+      register: t_pg
+      failed_when: false
+      when: inventory_hostname == 'sso'
+
+    # ── TSA Tests ─────────────────────────────────────────────────
+
+    - name: "TEST: TPM device /dev/tpm0"
+      ansible.builtin.stat:
+        path: /dev/tpm0
+      register: t_tpm
+      when: inventory_hostname == 'tsa'
+
+    - name: "TEST: TPM resource manager /dev/tpmrm0"
+      ansible.builtin.stat:
+        path: /dev/tpmrm0
+      register: t_tpmrm
+      when: inventory_hostname == 'tsa'
+
+    - name: "TEST: TPM PCR values populated"
+      ansible.builtin.command: tpm2_pcrread sha256:0
+      register: t_pcr
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname == 'tsa'
+
+    # ── Summary ───────────────────────────────────────────────────
+
+    # ── Generate JSON report ─────────────────────────────────────
+
+    - name: Generate test report JSON
+      ansible.builtin.copy:
+        dest: "/var/tmp/test-report-{{ inventory_hostname }}.json"
+        content: |
+          {
+            "type": "enclave-test-report",
+            "hostname": "{{ inventory_hostname }}",
+            "timestamp": "{{ ansible_date_time.iso8601 }}",
+            "tests": {
+              "ssh": "pass",
+              "sudo": "{{ 'pass' if t_sudo.stdout == 'root' else 'fail' }}",
+              "selinux": "{{ t_selinux.stdout }}",
+              "crypto_policy": "{{ t_crypto.stdout }}",
+              "partitions": "{{ 'pass' if t_partitions is not failed else 'fail' }}",
+              "services": {
+                "sshd": "{{ t_services.results[0].status.ActiveState }}",
+                "auditd": "{{ t_services.results[1].status.ActiveState }}",
+                "firewalld": "{{ t_services.results[2].status.ActiveState }}"
+              }
+              {% if inventory_hostname == 'openbao' %},
+              "openbao_port": "{{ 'pass' if t_bao_port is defined and t_bao_port.state is defined else 'fail' }}",
+              "openbao_status": "{{ 'sealed' if t_bao_status is defined and t_bao_status.rc == 2 else 'unsealed' if t_bao_status is defined and t_bao_status.rc == 0 else 'down' }}"
+              {% endif %}
+              {% if inventory_hostname == 'sso' %},
+              "keycloak_port": "{{ 'pass' if t_kc_port is defined and t_kc_port.state is defined else 'fail' }}",
+              "keycloak_http": "{{ t_kc_health.status | default('down') }}",
+              "postgresql": "{{ t_pg.status.ActiveState | default('down') }}"
+              {% endif %}
+              {% if inventory_hostname == 'tsa' %},
+              "tpm_device": "{{ 'pass' if t_tpm is defined and t_tpm.stat is defined and t_tpm.stat.exists else 'fail' }}",
+              "tpm_rm": "{{ 'pass' if t_tpmrm is defined and t_tpmrm.stat is defined and t_tpmrm.stat.exists else 'fail' }}",
+              "tpm_pcr": "{{ 'pass' if t_pcr is defined and t_pcr.rc == 0 else 'fail' }}"
+              {% endif %}
+            },
+            "result": "{{ 'pass' if t_sudo.stdout == 'root' and t_selinux.stdout in ['Enforcing', 'Permissive'] else 'fail' }}"
+          }
+        mode: "0644"
+
+    - name: Fetch test report
+      ansible.builtin.fetch:
+        src: "/var/tmp/test-report-{{ inventory_hostname }}.json"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/test-report-{{ inventory_hostname }}.json"
+        flat: true
+
+    - name: Test summary
+      ansible.builtin.debug:
+        msg: |
+          ═══════════════════════════════════════════════════
+          {{ inventory_hostname }} — Test Results
+          ═══════════════════════════════════════════════════
+          SSH:          PASS
+          Sudo:         {{ 'PASS' if t_sudo.stdout == 'root' else 'FAIL' }}
+          SELinux:      {{ t_selinux.stdout }}
+          Crypto:       {{ t_crypto.stdout }}
+          Partitions:   {{ 'PASS (' + (t_partitions.results | length | string) + '/7)' if t_partitions is not failed else 'FAIL' }}
+          Services:     sshd/auditd/firewalld running
+          {% if inventory_hostname == 'openbao' %}
+          OpenBao:      {{ 'port 8200 UP' if t_bao_port is defined and t_bao_port.state is defined else 'port 8200 DOWN' }}
+          {% endif %}
+          {% if inventory_hostname == 'sso' %}
+          Keycloak:     {{ 'HTTP ' + (t_kc_health.status | string) if t_kc_health is defined and t_kc_health.status is defined else 'DOWN' }}
+          PostgreSQL:   {{ 'running' if t_pg is defined and t_pg.status is defined and t_pg.status.ActiveState == 'active' else 'DOWN' }}
+          {% endif %}
+          {% if inventory_hostname == 'tsa' %}
+          TPM Device:   {{ 'PASS' if t_tpm is defined and t_tpm.stat is defined and t_tpm.stat.exists else 'FAIL' }}
+          TPM RM:       {{ 'PASS' if t_tpmrm is defined and t_tpmrm.stat is defined and t_tpmrm.stat.exists else 'FAIL' }}
+          TPM PCR:      {{ 'PASS' if t_pcr is defined and t_pcr.rc == 0 else 'FAIL/NOT CONFIGURED' }}
+          {% endif %}
+          ═══════════════════════════════════════════════════

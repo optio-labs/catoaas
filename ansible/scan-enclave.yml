@@ -1,0 +1,347 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# scan-enclave.yml — Run all security scans across enclave VMs
+#
+# Usage:
+#   make scan-stig         OpenSCAP STIG scan (CM-6)
+#   make scan-cve          Vuls CVE scan (RA-5)
+#   make scan-malware      ClamAV malware scan (SI-3)
+#   make scan-integrity    AIDE file integrity (SI-7)
+#   make scan-all          All scans on all VMs
+#
+# NIST Control Mapping:
+#   CM-6  Configuration Settings    → OpenSCAP STIG
+#   RA-5  Vulnerability Scanning    → Vuls CVE
+#   SI-2  Flaw Remediation          → OpenSCAP + Vuls
+#   SI-3  Malicious Code Protection → ClamAV
+#   SI-7  Software Integrity        → AIDE
+#   CA-7  Continuous Monitoring      → All combined
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Enclave security scans
+  hosts: "{{ target_hosts | default('enclave') }}"
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    scan_type: "{{ lookup('env', 'SCAN_TYPE') | default('all', true) }}"
+    scan_output: /var/tmp/scan-results
+    oscap_profile: xccdf_org.ssgproject.content_profile_stig
+    oscap_datastream: /usr/share/xml/scap/ssg/content/ssg-rl9-ds.xml
+
+  tasks:
+    - name: Create scan output directory
+      ansible.builtin.file:
+        path: "{{ scan_output }}"
+        state: directory
+        mode: "0755"
+
+    # ══════════════════════════════════════════════════════════════
+    # STIG SCAN (CM-6, SI-2)
+    # ══════════════════════════════════════════════════════════════
+
+    - name: "STIG SCAN (CM-6): OpenSCAP configuration compliance"
+      when: scan_type in ['all', 'stig']
+      block:
+        - name: Run OpenSCAP STIG scan
+          ansible.builtin.shell: |
+            oscap xccdf eval \
+              --profile {{ oscap_profile }} \
+              --results {{ scan_output }}/stig-results.xml \
+              --report {{ scan_output }}/stig-report.html \
+              {{ oscap_datastream }} 2>&1; true
+          changed_when: false
+
+        - name: Generate STIG scan JSON summary
+          ansible.builtin.shell: |
+            PASS=$(grep -c 'result.*pass' {{ scan_output }}/stig-results.xml 2>/dev/null || echo 0)
+            FAIL=$(grep -c 'result.*fail' {{ scan_output }}/stig-results.xml 2>/dev/null || echo 0)
+            TOTAL=$((PASS + FAIL))
+            if [ $TOTAL -gt 0 ]; then
+              SCORE=$(echo "scale=1; $PASS * 100 / $TOTAL" | bc 2>/dev/null || echo "0")
+            else
+              SCORE="0"
+            fi
+            cat > {{ scan_output }}/stig-summary.json << EOF
+            {
+              "type": "stig-scan",
+              "nist_controls": ["CM-6", "SI-2"],
+              "hostname": "$(hostname)",
+              "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+              "tool": "OpenSCAP",
+              "profile": "{{ oscap_profile }}",
+              "results": {
+                "pass": $PASS,
+                "fail": $FAIL,
+                "total": $TOTAL,
+                "score_pct": $SCORE
+              }
+            }
+            EOF
+          changed_when: false
+
+        - name: Fetch STIG results
+          ansible.builtin.fetch:
+            src: "{{ scan_output }}/{{ item }}"
+            dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/scan-stig-{{ inventory_hostname }}-{{ item }}"
+            flat: true
+          loop:
+            - stig-results.xml
+            - stig-report.html
+            - stig-summary.json
+
+    # ══════════════════════════════════════════════════════════════
+    # CVE SCAN (RA-5)
+    # ══════════════════════════════════════════════════════════════
+
+    - name: "CVE SCAN (RA-5): Vuls package vulnerability scan"
+      when: scan_type in ['all', 'cve']
+      block:
+        - name: Check if Vuls is installed
+          ansible.builtin.stat:
+            path: /usr/local/bin/vuls
+          register: vuls_installed
+
+        - name: Install Vuls
+          when: not vuls_installed.stat.exists
+          block:
+            - name: Download Vuls installer
+              ansible.builtin.get_url:
+                url: https://raw.githubusercontent.com/vulsio/vulsctl/master/install-host/install.sh
+                dest: /tmp/vuls-install.sh
+                mode: "0755"
+
+            - name: Run Vuls installer
+              ansible.builtin.command: bash /tmp/vuls-install.sh
+              args:
+                creates: /usr/local/bin/vuls
+
+            - name: Clean up installer
+              ansible.builtin.file:
+                path: /tmp/vuls-install.sh
+                state: absent
+
+        - name: Create Vuls config for localhost scan
+          ansible.builtin.copy:
+            dest: /root/config.toml
+            mode: "0644"
+            content: |
+              [servers]
+              [servers.localhost]
+              host = "127.0.0.1"
+              port = "local"
+              scanMode = ["fast"]
+
+        - name: Run Vuls scan
+          ansible.builtin.shell: |
+            cd /root
+            vuls scan 2>&1
+          register: vuls_scan
+          changed_when: false
+          failed_when: false
+
+        - name: Generate Vuls JSON report
+          ansible.builtin.shell: |
+            cd /root
+            vuls report -format-json 2>&1
+          register: vuls_report
+          changed_when: false
+          failed_when: false
+
+        - name: Generate CVE scan summary
+          ansible.builtin.shell: |
+            TOTAL=$(vuls report -format-one-line-text 2>/dev/null | grep -oP 'Total: \K\d+' || echo 0)
+            HIGH=$(vuls report -format-one-line-text 2>/dev/null | grep -oP 'High: \K\d+' || echo 0)
+            MEDIUM=$(vuls report -format-one-line-text 2>/dev/null | grep -oP 'Medium: \K\d+' || echo 0)
+            LOW=$(vuls report -format-one-line-text 2>/dev/null | grep -oP 'Low: \K\d+' || echo 0)
+            cat > {{ scan_output }}/cve-summary.json << EOF
+            {
+              "type": "cve-scan",
+              "nist_controls": ["RA-5", "SI-2"],
+              "hostname": "$(hostname)",
+              "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+              "tool": "Vuls",
+              "results": {
+                "total": $TOTAL,
+                "high": $HIGH,
+                "medium": $MEDIUM,
+                "low": $LOW
+              }
+            }
+            EOF
+          changed_when: false
+
+        - name: Fetch CVE results
+          ansible.builtin.fetch:
+            src: "{{ scan_output }}/cve-summary.json"
+            dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/scan-cve-{{ inventory_hostname }}-summary.json"
+            flat: true
+
+    # ══════════════════════════════════════════════════════════════
+    # MALWARE SCAN (SI-3)
+    # ══════════════════════════════════════════════════════════════
+
+    - name: "MALWARE SCAN (SI-3): ClamAV filesystem scan"
+      when: scan_type in ['all', 'malware']
+      block:
+        - name: Check if ClamAV is installed
+          ansible.builtin.command: clamscan --version
+          register: clam_installed
+          changed_when: false
+          failed_when: false
+
+        - name: Install ClamAV if needed
+          ansible.builtin.dnf:
+            name:
+              - clamav
+              - clamav-update
+            state: present
+          when: clam_installed.rc != 0
+
+        - name: Update ClamAV signatures
+          ansible.builtin.command: freshclam
+          changed_when: false
+          failed_when: false
+
+        - name: Run ClamAV scan on critical directories
+          ansible.builtin.shell: |
+            clamscan -r --infected --no-summary \
+              /usr/bin /usr/sbin /usr/lib /usr/lib64 \
+              /etc /opt /home \
+              2>&1 | tee {{ scan_output }}/clamscan-report.txt
+            echo "EXIT_CODE=$?" >> {{ scan_output }}/clamscan-report.txt
+          changed_when: false
+
+        - name: Generate malware scan summary
+          ansible.builtin.shell: |
+            INFECTED=$(grep -c "FOUND" {{ scan_output }}/clamscan-report.txt 2>/dev/null || echo 0)
+            SCANNED=$(grep -c "OK$" {{ scan_output }}/clamscan-report.txt 2>/dev/null || echo 0)
+            cat > {{ scan_output }}/malware-summary.json << EOF
+            {
+              "type": "malware-scan",
+              "nist_controls": ["SI-3"],
+              "hostname": "$(hostname)",
+              "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+              "tool": "ClamAV",
+              "tool_version": "$(clamscan --version 2>/dev/null | head -1)",
+              "results": {
+                "files_scanned": $SCANNED,
+                "infected": $INFECTED,
+                "clean": $([ $INFECTED -eq 0 ] && echo true || echo false)
+              }
+            }
+            EOF
+          changed_when: false
+
+        - name: Fetch malware results
+          ansible.builtin.fetch:
+            src: "{{ scan_output }}/{{ item }}"
+            dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/scan-malware-{{ inventory_hostname }}-{{ item }}"
+            flat: true
+          loop:
+            - clamscan-report.txt
+            - malware-summary.json
+
+    # ══════════════════════════════════════════════════════════════
+    # INTEGRITY SCAN (SI-7)
+    # ══════════════════════════════════════════════════════════════
+
+    - name: "INTEGRITY SCAN (SI-7): AIDE file integrity check"
+      when: scan_type in ['all', 'integrity']
+      block:
+        - name: Check if AIDE database exists
+          ansible.builtin.stat:
+            path: /var/lib/aide/aide.db.gz
+          register: aide_db
+
+        - name: Initialize AIDE database if missing
+          ansible.builtin.shell: |
+            aide --init
+            mv /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+          when: not aide_db.stat.exists
+
+        - name: Run AIDE integrity check
+          ansible.builtin.shell: |
+            aide --check > {{ scan_output }}/aide-report.txt 2>&1; true
+          changed_when: false
+
+        - name: Generate integrity scan summary
+          ansible.builtin.shell: |
+            ADDED=$(grep -c "^Added:" {{ scan_output }}/aide-report.txt 2>/dev/null || echo 0)
+            REMOVED=$(grep -c "^Removed:" {{ scan_output }}/aide-report.txt 2>/dev/null || echo 0)
+            CHANGED=$(grep -c "^Changed:" {{ scan_output }}/aide-report.txt 2>/dev/null || echo 0)
+            cat > {{ scan_output }}/integrity-summary.json << EOF
+            {
+              "type": "integrity-scan",
+              "nist_controls": ["SI-7"],
+              "hostname": "$(hostname)",
+              "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+              "tool": "AIDE",
+              "results": {
+                "added": $ADDED,
+                "removed": $REMOVED,
+                "changed": $CHANGED,
+                "clean": $([ $ADDED -eq 0 ] && [ $REMOVED -eq 0 ] && [ $CHANGED -eq 0 ] && echo true || echo false)
+              }
+            }
+            EOF
+          changed_when: false
+
+        - name: Fetch integrity results
+          ansible.builtin.fetch:
+            src: "{{ scan_output }}/{{ item }}"
+            dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/scan-integrity-{{ inventory_hostname }}-{{ item }}"
+            flat: true
+          loop:
+            - aide-report.txt
+            - integrity-summary.json
+
+    # ══════════════════════════════════════════════════════════════
+    # SCAN SUMMARY
+    # ══════════════════════════════════════════════════════════════
+
+    - name: Generate combined scan report
+      ansible.builtin.shell: |
+        cat > {{ scan_output }}/scan-combined.json << EOF
+        {
+          "type": "enclave-scan-report",
+          "hostname": "$(hostname)",
+          "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+          "scan_type": "{{ scan_type }}",
+          "nist_controls": {
+            "CM-6": "$([ -f {{ scan_output }}/stig-summary.json ] && echo 'scanned' || echo 'skipped')",
+            "RA-5": "$([ -f {{ scan_output }}/cve-summary.json ] && echo 'scanned' || echo 'skipped')",
+            "SI-2": "$([ -f {{ scan_output }}/stig-summary.json ] && echo 'scanned' || echo 'skipped')",
+            "SI-3": "$([ -f {{ scan_output }}/malware-summary.json ] && echo 'scanned' || echo 'skipped')",
+            "SI-7": "$([ -f {{ scan_output }}/integrity-summary.json ] && echo 'scanned' || echo 'skipped')",
+            "CA-7": "$([ '{{ scan_type }}' = 'all' ] && echo 'continuous-monitoring' || echo 'partial')"
+          }
+        }
+        EOF
+      changed_when: false
+
+    - name: Fetch combined scan report
+      ansible.builtin.fetch:
+        src: "{{ scan_output }}/scan-combined.json"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/scan-combined-{{ inventory_hostname }}.json"
+        flat: true
+
+    - name: Scan complete
+      ansible.builtin.debug:
+        msg: |
+          {{ inventory_hostname }} — Scan Complete ({{ scan_type }})
+          ═══════════════════════════════════════════
+          {% if scan_type in ['all', 'stig'] %}
+          STIG (CM-6):      OpenSCAP — see stig-summary.json
+          {% endif %}
+          {% if scan_type in ['all', 'cve'] %}
+          CVE (RA-5):       Vuls — see cve-summary.json
+          {% endif %}
+          {% if scan_type in ['all', 'malware'] %}
+          Malware (SI-3):   ClamAV — see malware-summary.json
+          {% endif %}
+          {% if scan_type in ['all', 'integrity'] %}
+          Integrity (SI-7): AIDE — see integrity-summary.json
+          {% endif %}
+          ═══════════════════════════════════════════

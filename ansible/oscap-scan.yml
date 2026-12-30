@@ -1,0 +1,118 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# oscap-scan.yml — Run OpenSCAP STIG/CIS scan on enclave VMs
+#
+# Usage:
+#   make oscap                          Run STIG scan (default)
+#   make oscap OSCAP_PROFILE=cis        Run CIS scan
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: OpenSCAP compliance scan
+  hosts: enclave
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    oscap_profile: "{{ lookup('env', 'OSCAP_PROFILE') | default('stig', true) }}"
+    oscap_datastream: /usr/share/xml/scap/ssg/content/ssg-rl9-ds.xml
+    oscap_profiles:
+      stig: xccdf_org.ssgproject.content_profile_stig
+      cis: xccdf_org.ssgproject.content_profile_cis
+      cis_l1: xccdf_org.ssgproject.content_profile_cis_server_l1
+      hipaa: xccdf_org.ssgproject.content_profile_hipaa
+      pci: xccdf_org.ssgproject.content_profile_pci-dss
+
+  tasks:
+    - name: Verify OpenSCAP is installed
+      ansible.builtin.command: oscap --version
+      register: oscap_version
+      changed_when: false
+
+    - name: Display scan info
+      ansible.builtin.debug:
+        msg: |
+          OpenSCAP scan starting:
+            Host:    {{ inventory_hostname }}
+            Profile: {{ oscap_profile }} ({{ oscap_profiles[oscap_profile] }})
+            Scanner: {{ oscap_version.stdout_lines[0] }}
+
+    - name: Run OpenSCAP scan
+      ansible.builtin.shell: |
+        oscap xccdf eval \
+          --profile {{ oscap_profiles[oscap_profile] }} \
+          --results /var/tmp/oscap-{{ oscap_profile }}-results.xml \
+          --report /var/tmp/oscap-{{ oscap_profile }}-report.html \
+          {{ oscap_datastream }} 2>&1; true
+      register: oscap_output
+      changed_when: false
+
+    - name: Display scan summary
+      ansible.builtin.debug:
+        msg: "{{ oscap_output.stdout_lines | last }}"
+
+    - name: Generate JSON summary
+      ansible.builtin.shell: |
+        PASS=$(grep -c 'result.*pass' /var/tmp/oscap-{{ oscap_profile }}-results.xml 2>/dev/null || echo 0)
+        FAIL=$(grep -c 'result.*fail' /var/tmp/oscap-{{ oscap_profile }}-results.xml 2>/dev/null || echo 0)
+        NOTCHECK=$(grep -c 'result.*notchecked' /var/tmp/oscap-{{ oscap_profile }}-results.xml 2>/dev/null || echo 0)
+        TOTAL=$((PASS + FAIL + NOTCHECK))
+        if [ $TOTAL -gt 0 ]; then
+          SCORE=$(echo "scale=1; $PASS * 100 / ($PASS + $FAIL)" | bc 2>/dev/null || echo "0")
+        else
+          SCORE="0"
+        fi
+        cat > /var/tmp/oscap-{{ oscap_profile }}-summary.json << JSONEOF
+        {
+          "type": "oscap-scan",
+          "profile": "{{ oscap_profile }}",
+          "profile_id": "{{ oscap_profiles[oscap_profile] }}",
+          "hostname": "$(hostname)",
+          "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+          "results": {
+            "pass": $PASS,
+            "fail": $FAIL,
+            "notchecked": $NOTCHECK,
+            "total": $TOTAL,
+            "score_pct": $SCORE
+          },
+          "files": {
+            "results_xml": "oscap-{{ oscap_profile }}-results-{{ inventory_hostname }}.xml",
+            "report_html": "oscap-{{ oscap_profile }}-report-{{ inventory_hostname }}.html"
+          }
+        }
+        JSONEOF
+        cat /var/tmp/oscap-{{ oscap_profile }}-summary.json
+      register: scan_summary
+      changed_when: false
+
+    - name: Display score
+      ansible.builtin.debug:
+        msg: "{{ scan_summary.stdout }}"
+
+    - name: Fetch results XML
+      ansible.builtin.fetch:
+        src: "/var/tmp/oscap-{{ oscap_profile }}-results.xml"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/oscap-{{ oscap_profile }}-results-{{ inventory_hostname }}.xml"
+        flat: true
+
+    - name: Fetch report HTML
+      ansible.builtin.fetch:
+        src: "/var/tmp/oscap-{{ oscap_profile }}-report.html"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/oscap-{{ oscap_profile }}-report-{{ inventory_hostname }}.html"
+        flat: true
+
+    - name: Fetch JSON summary
+      ansible.builtin.fetch:
+        src: "/var/tmp/oscap-{{ oscap_profile }}-summary.json"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/oscap-{{ oscap_profile }}-summary-{{ inventory_hostname }}.json"
+        flat: true
+
+    - name: Scan complete
+      ansible.builtin.debug:
+        msg: |
+          OpenSCAP {{ oscap_profile | upper }} scan complete:
+            Results: artifacts/builds/latest/audit/
+            HTML:    oscap-{{ oscap_profile }}-report-{{ inventory_hostname }}.html
+            XML:     oscap-{{ oscap_profile }}-results-{{ inventory_hostname }}.xml
+            JSON:    oscap-{{ oscap_profile }}-summary-{{ inventory_hostname }}.json

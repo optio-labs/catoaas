@@ -1,0 +1,57 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# harden.yml — Apply DISA STIG hardening to running VMs
+#
+# Runs AFTER pre-harden.yml has protected admin access.
+# Uses ansible-lockdown.rhel9_stig role.
+#
+# Usage:
+#   make harden    (runs pre-harden → harden → post-harden)
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Apply DISA STIG hardening
+  hosts: enclave
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    # Apply high-disruption controls
+    rhel9stig_disruption_high: True
+    # Keep SSH functional for Ansible
+    rhel9stig_ssh_allow_groups:
+      - wheel
+
+  pre_tasks:
+    - name: Verify pre-harden was run (packer sudoers is immutable)
+      ansible.builtin.command: lsattr /etc/sudoers.d/99-packer
+      register: packer_attrs
+      changed_when: false
+
+    - name: Confirm immutable flag
+      ansible.builtin.assert:
+        that: "'i' in packer_attrs.stdout"
+        fail_msg: "ABORT: Run 'make pre-harden' first — packer sudoers is not protected"
+        success_msg: "Packer sudoers is immutable — STIG role cannot remove NOPASSWD"
+
+    - name: Remove ctrl-alt-del symlink (prevents STIG role failure)
+      ansible.builtin.file:
+        path: /etc/systemd/system/ctrl-alt-del.target
+        state: absent
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Display target info
+      ansible.builtin.debug:
+        msg: >-
+          Hardening {{ ansible_hostname }}
+          ({{ ansible_distribution }} {{ ansible_distribution_version }})
+
+  roles:
+    - role: ansible-lockdown.rhel9_stig
+
+  post_tasks:
+    - name: STIG role completed
+      ansible.builtin.debug:
+        msg: "STIG hardening complete — run 'make post-harden' to restore access"

@@ -1,0 +1,270 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# stig-export.yml — Convert OpenSCAP XCCDF results to CKL/CKLB
+#
+# Usage:
+#   make stig-export           Generate .ckl + .cklb for all VMs
+#
+# Generates:
+#   .cklb (JSON) — STIG Viewer 3.x / eMASS (preferred for cATO)
+#   .ckl  (XML)  — STIG Viewer 2.x / legacy eMASS
+#
+# NIST SP 800-137: Continuous Monitoring → eMASS ingestion
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Generate STIG checklists for eMASS
+  hosts: "{{ target_hosts | default('enclave') }}"
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    scan_output: /var/tmp/scan-results
+    oscap_profile: xccdf_org.ssgproject.content_profile_stig
+    oscap_datastream: /usr/share/xml/scap/ssg/content/ssg-rl9-ds.xml
+    stig_version: "V2R10"
+
+  tasks:
+    - name: Create scan output directory
+      ansible.builtin.file:
+        path: "{{ scan_output }}"
+        state: directory
+        mode: "0755"
+
+    # ── Run OpenSCAP if results don't exist ───────────────────────
+
+    - name: Check for existing XCCDF results
+      ansible.builtin.stat:
+        path: "{{ scan_output }}/stig-results.xml"
+      register: existing_results
+
+    - name: Run OpenSCAP scan if no results exist
+      ansible.builtin.shell: |
+        oscap xccdf eval \
+          --profile {{ oscap_profile }} \
+          --results {{ scan_output }}/stig-results.xml \
+          --report {{ scan_output }}/stig-report.html \
+          {{ oscap_datastream }} 2>&1; true
+      when: not existing_results.stat.exists
+      changed_when: false
+
+    # ── Generate .cklb (JSON — STIG Viewer 3.x / eMASS) ──────────
+
+    - name: Generate CKLB checklist (JSON)
+      ansible.builtin.shell: |
+        python3 << 'PYEOF'
+        import xml.etree.ElementTree as ET
+        import json
+        import datetime
+        import socket
+        import uuid
+
+        hostname = socket.gethostname()
+        ip = socket.gethostbyname(hostname) if hostname != 'localhost' else '{{ ansible_default_ipv4.address | default("0.0.0.0") }}'
+        now = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        # Parse XCCDF results
+        tree = ET.parse('{{ scan_output }}/stig-results.xml')
+        root = tree.getroot()
+
+        # Handle namespaces
+        ns = {
+            'xccdf': 'http://checklists.nist.gov/xccdf/1.2',
+            'cpe': 'http://cpe.mitre.org/dictionary/2.0'
+        }
+
+        # Extract rule results
+        findings = []
+        test_result = root.find('.//xccdf:TestResult', ns)
+        if test_result is not None:
+            for rule_result in test_result.findall('xccdf:rule-result', ns):
+                rule_id = rule_result.get('idref', '')
+                result = rule_result.find('xccdf:result', ns)
+                result_text = result.text if result is not None else 'unknown'
+
+                # Map OpenSCAP result to STIG status
+                status_map = {
+                    'pass': 'NotAFinding',
+                    'fail': 'Open',
+                    'error': 'Open',
+                    'notchecked': 'Not_Reviewed',
+                    'notapplicable': 'Not_Applicable',
+                    'notselected': 'Not_Reviewed',
+                    'informational': 'Not_Reviewed'
+                }
+                stig_status = status_map.get(result_text, 'Not_Reviewed')
+
+                findings.append({
+                    'rule_id': rule_id,
+                    'result': result_text,
+                    'status': stig_status,
+                    'finding_details': f'Automated scan by OpenSCAP at {now}',
+                    'comments': ''
+                })
+
+        # Count results
+        pass_count = sum(1 for f in findings if f['status'] == 'NotAFinding')
+        fail_count = sum(1 for f in findings if f['status'] == 'Open')
+        na_count = sum(1 for f in findings if f['status'] == 'Not_Applicable')
+        nr_count = sum(1 for f in findings if f['status'] == 'Not_Reviewed')
+
+        # Build CKLB structure
+        cklb = {
+            'title': f'RHEL 9 STIG {{ stig_version }} — {hostname}',
+            'id': str(uuid.uuid4()),
+            'stigs': [{
+                'stig_name': 'Red Hat Enterprise Linux 9 STIG',
+                'display_name': f'RHEL 9 STIG {{ stig_version }}',
+                'stig_id': 'RHEL_9_STIG',
+                'version': '{{ stig_version }}',
+                'release_info': 'Automated scan via OpenSCAP',
+                'rules': findings
+            }],
+            'target_data': {
+                'hostname': hostname,
+                'ip_address': ip,
+                'mac_address': '{{ ansible_default_ipv4.macaddress | default("00:00:00:00:00:00") }}',
+                'fqdn': f'{hostname}.optio-labs.com',
+                'role': 'Member Server',
+                'technology_area': 'UNIX OS',
+                'asset_type': 'Computing'
+            },
+            'metadata': {
+                'type': 'cklb-export',
+                'generated_by': 'ATOaaS IaC Pipeline',
+                'generated_at': now,
+                'tool': 'OpenSCAP',
+                'profile': '{{ oscap_profile }}',
+                'nist_controls': ['CM-6', 'SI-2', 'CA-7'],
+                'summary': {
+                    'total': len(findings),
+                    'pass': pass_count,
+                    'fail': fail_count,
+                    'not_applicable': na_count,
+                    'not_reviewed': nr_count,
+                    'score_pct': round(pass_count * 100 / max(pass_count + fail_count, 1), 1)
+                }
+            }
+        }
+
+        with open('{{ scan_output }}/{{ inventory_hostname }}.cklb', 'w') as f:
+            json.dump(cklb, f, indent=2)
+
+        print(f'CKLB generated: {len(findings)} findings')
+        print(f'  Pass: {pass_count}, Fail: {fail_count}, N/A: {na_count}, NR: {nr_count}')
+        print(f'  Score: {cklb["metadata"]["summary"]["score_pct"]}%')
+        PYEOF
+      changed_when: false
+      register: cklb_output
+
+    - name: Display CKLB results
+      ansible.builtin.debug:
+        msg: "{{ cklb_output.stdout_lines }}"
+
+    # ── Generate .ckl (XML — STIG Viewer 2.x / legacy eMASS) ─────
+
+    - name: Generate CKL checklist (XML)
+      ansible.builtin.shell: |
+        python3 << 'PYEOF'
+        import xml.etree.ElementTree as ET
+        import json
+        import datetime
+
+        # Read the CKLB we just generated
+        with open('{{ scan_output }}/{{ inventory_hostname }}.cklb') as f:
+            cklb = json.load(f)
+
+        now = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+        target = cklb['target_data']
+
+        # Build CKL XML
+        checklist = ET.Element('CHECKLIST')
+
+        # Asset info
+        asset = ET.SubElement(checklist, 'ASSET')
+        for tag, val in [
+            ('ROLE', target.get('role', 'Member Server')),
+            ('ASSET_TYPE', target.get('asset_type', 'Computing')),
+            ('HOST_NAME', target['hostname']),
+            ('HOST_IP', target['ip_address']),
+            ('HOST_MAC', target['mac_address']),
+            ('HOST_FQDN', target['fqdn']),
+            ('TECH_AREA', target.get('technology_area', 'UNIX OS')),
+            ('TARGET_KEY', ''),
+            ('WEB_OR_DATABASE', 'false'),
+            ('WEB_DB_SITE', ''),
+            ('WEB_DB_INSTANCE', '')
+        ]:
+            el = ET.SubElement(asset, tag)
+            el.text = str(val)
+
+        # STIG info
+        stigs = ET.SubElement(checklist, 'STIGS')
+        istig = ET.SubElement(stigs, 'iSTIG')
+
+        stig_info = ET.SubElement(istig, 'STIG_INFO')
+        for name, val in [
+            ('title', cklb['stigs'][0]['stig_name']),
+            ('version', cklb['stigs'][0]['version']),
+            ('releaseinfo', cklb['stigs'][0]['release_info']),
+            ('stigid', cklb['stigs'][0]['stig_id'])
+        ]:
+            si = ET.SubElement(stig_info, 'SI_DATA')
+            sid_name = ET.SubElement(si, 'SID_NAME')
+            sid_name.text = name
+            sid_data = ET.SubElement(si, 'SID_DATA')
+            sid_data.text = str(val)
+
+        # Findings
+        for finding in cklb['stigs'][0]['rules']:
+            vuln = ET.SubElement(istig, 'VULN')
+
+            stig_data = ET.SubElement(vuln, 'STIG_DATA')
+            attr = ET.SubElement(stig_data, 'VULN_ATTRIBUTE')
+            attr.text = 'Rule_ID'
+            attr_data = ET.SubElement(stig_data, 'ATTRIBUTE_DATA')
+            attr_data.text = finding['rule_id']
+
+            status = ET.SubElement(vuln, 'STATUS')
+            status.text = finding['status']
+
+            details = ET.SubElement(vuln, 'FINDING_DETAILS')
+            details.text = finding.get('finding_details', '')
+
+            comments = ET.SubElement(vuln, 'COMMENTS')
+            comments.text = finding.get('comments', '')
+
+        # Write CKL
+        tree = ET.ElementTree(checklist)
+        ET.indent(tree, space='  ')
+        tree.write('{{ scan_output }}/{{ inventory_hostname }}.ckl',
+                   xml_declaration=True, encoding='UTF-8')
+        print(f'CKL generated: {{ scan_output }}/{{ inventory_hostname }}.ckl')
+        PYEOF
+      changed_when: false
+
+    # ── Fetch checklists ──────────────────────────────────────────
+
+    - name: Fetch CKLB (JSON)
+      ansible.builtin.fetch:
+        src: "{{ scan_output }}/{{ inventory_hostname }}.cklb"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/{{ inventory_hostname }}.cklb"
+        flat: true
+
+    - name: Fetch CKL (XML)
+      ansible.builtin.fetch:
+        src: "{{ scan_output }}/{{ inventory_hostname }}.ckl"
+        dest: "{{ playbook_dir }}/../artifacts/builds/latest/audit/{{ inventory_hostname }}.ckl"
+        flat: true
+
+    - name: Export complete
+      ansible.builtin.debug:
+        msg: |
+          STIG checklists exported for {{ inventory_hostname }}:
+            CKLB (JSON): {{ inventory_hostname }}.cklb — STIG Viewer 3.x / eMASS
+            CKL (XML):   {{ inventory_hostname }}.ckl  — STIG Viewer 2.x / eMASS
+
+          eMASS import:
+            1. Verify hostname/IP/MAC match your eMASS asset record
+            2. Upload .cklb (preferred) or .ckl to eMASS scan results
+            3. eMASS maps findings to NIST controls automatically

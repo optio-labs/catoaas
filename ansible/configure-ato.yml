@@ -1,0 +1,544 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-ato.yml — ATO Ops Node + Evidence Server
+#
+# Usage:
+#   make configure-ato
+#
+# Installs:
+#   - Nginx (serves ATO evidence + STIG reports)
+#   - Ops tools (ansible, oscap, trivy, syft, cosign)
+#   - Packer ECDSA key (SSH to all enclave VMs)
+#   - Makefile + playbooks + inventory
+#   - DISA STIG repository
+#   - Evidence dashboard
+#
+# The ATO VM is the ops node INSIDE the enclave.
+# It runs make harden, make oscap, make test, make ato-bundle
+# against all other enclave VMs.
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure ATO Ops Node + Evidence Server
+  hosts: ato
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    ato_home: /opt/ato
+    ato_www: /opt/ato/www
+    ato_evidence: /opt/ato/www/evidence
+    ato_repo: /opt/ato/repo
+    ato_stigs: /opt/ato/stigs
+    ato_iac: /opt/ato/iac
+    nginx_port: 8080
+    ops_user: packer
+    iac_source: /apps/sancus/optio-labs/infrastructure/optiolabs/iac
+
+  tasks:
+    # ── DNS + Firewall ────────────────────────────────────────────
+
+    - name: Check if DNS is working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure network if needed
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Set DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - "firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent"
+            - "firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent"
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            timeout: 60
+
+    # ── Ansible tmp fix ───────────────────────────────────────────
+
+    - name: Fix Ansible tmp directory permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - /var/tmp/.ansible
+        - /var/tmp/.ansible/tmp
+
+    # ── Install Evidence Server packages ──────────────────────────
+
+    - name: Install ATO server packages
+      ansible.builtin.dnf:
+        name:
+          - nginx
+          - createrepo_c
+          - libxslt
+          - python3
+          - python3-pip
+          - make
+          - tar
+          - gzip
+          - rsync
+        state: present
+
+    # ── Install Ops Tools ─────────────────────────────────────────
+
+    - name: Install OpenSCAP scanner
+      ansible.builtin.dnf:
+        name:
+          - openscap-scanner
+          - scap-security-guide
+        state: present
+
+    - name: Install Ansible via pip (venv)
+      block:
+        - name: Create ops venv
+          ansible.builtin.command: python3 -m venv /opt/ops-venv
+          args:
+            creates: /opt/ops-venv/bin/python3
+
+        - name: Install Ansible + lint in venv
+          ansible.builtin.pip:
+            name:
+              - ansible-core
+              - ansible-lint
+            virtualenv: /opt/ops-venv
+            state: present
+
+        - name: Symlink Ansible binaries to PATH
+          ansible.builtin.file:
+            src: "/opt/ops-venv/bin/{{ item }}"
+            dest: "/usr/local/bin/{{ item }}"
+            state: link
+          loop:
+            - ansible
+            - ansible-playbook
+            - ansible-galaxy
+            - ansible-vault
+            - ansible-lint
+
+    - name: Install Ansible Galaxy collections
+      become_user: "{{ ops_user }}"
+      ansible.builtin.command: >
+        /usr/local/bin/ansible-galaxy collection install
+        community.general ansible.posix community.libvirt community.postgresql
+      args:
+        creates: "/home/{{ ops_user }}/.ansible/collections/ansible_collections/community/general"
+
+    # ── Create directory structure ────────────────────────────────
+
+    - name: Create ATO directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ ato_home }}"
+        - "{{ ato_www }}"
+        - "{{ ato_evidence }}"
+        - "{{ ato_evidence }}/builds"
+        - "{{ ato_evidence }}/scans"
+        - "{{ ato_evidence }}/checklists"
+        - "{{ ato_evidence }}/reports"
+        - "{{ ato_repo }}"
+        - "{{ ato_repo }}/rocky9"
+        - "{{ ato_stigs }}"
+        - "{{ ato_stigs }}/xml"
+        - "{{ ato_stigs }}/checklists"
+        - "{{ ato_iac }}"
+        - "{{ ato_iac }}/ansible"
+        - "{{ ato_iac }}/ansible/inventory"
+        - "{{ ato_iac }}/packer"
+        - "{{ ato_iac }}/artifacts"
+
+    # ── Copy IaC pipeline to ATO ──────────────────────────────────
+
+    - name: Set IaC directory ownership to ops user
+      ansible.builtin.file:
+        path: "{{ ato_iac }}"
+        state: directory
+        owner: "{{ ops_user }}"
+        group: "{{ ops_user }}"
+        recurse: true
+
+    - name: Copy Makefile
+      ansible.builtin.copy:
+        src: "{{ iac_source }}/Makefile"
+        dest: "{{ ato_iac }}/Makefile"
+        owner: "{{ ops_user }}"
+        mode: "0644"
+
+    - name: Copy Ansible playbooks
+      ansible.builtin.copy:
+        src: "{{ iac_source }}/ansible/"
+        dest: "{{ ato_iac }}/ansible/"
+        mode: "0644"
+
+    - name: Generate ATO-local inventory (correct key path)
+      ansible.builtin.copy:
+        dest: "{{ ato_iac }}/ansible/inventory/enclave.ini"
+        owner: "{{ ops_user }}"
+        mode: "0644"
+        content: |
+          [enclave]
+          openbao ansible_host=192.168.123.61
+          sso     ansible_host=192.168.123.62
+          tsa     ansible_host=192.168.123.63
+          idm     ansible_host=192.168.123.60
+          ato     ansible_host=192.168.123.64
+
+          [enclave:vars]
+          ansible_user=packer
+          ansible_ssh_private_key_file={{ ato_iac }}/packer/packer_ecdsa
+          ansible_remote_tmp=/var/tmp/.ansible/tmp
+
+          [secrets]
+          openbao
+
+          [identity]
+          idm
+          sso
+
+          [attestation]
+          tsa
+
+          [compliance]
+          ato
+
+    - name: Copy STIG files to ATO
+      ansible.builtin.copy:
+        src: "{{ iac_source }}/stigs/"
+        dest: "{{ ato_iac }}/stigs/"
+        mode: "0644"
+      failed_when: false
+
+    - name: Copy packer ECDSA public key
+      ansible.builtin.copy:
+        src: "{{ iac_source }}/packer/packer_ecdsa.pub"
+        dest: "{{ ato_iac }}/packer/packer_ecdsa.pub"
+        mode: "0644"
+
+    - name: Copy packer ECDSA private key
+      ansible.builtin.copy:
+        src: "{{ iac_source }}/packer/packer_ecdsa"
+        dest: "{{ ato_iac }}/packer/packer_ecdsa"
+        mode: "0600"
+        owner: "{{ ops_user }}"
+      no_log: true
+
+    # ── Configure /etc/hosts for enclave VMs ──────────────────────
+
+    - name: Add enclave VM hostnames
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: ".*{{ item.name }}.*"
+        line: "{{ item.ip }} {{ item.name }}"
+        state: present
+      loop:
+        - { name: openbao, ip: "192.168.123.61" }
+        - { name: sso, ip: "192.168.123.62" }
+        - { name: tsa, ip: "192.168.123.63" }
+        - { name: idm, ip: "192.168.123.60" }
+        - { name: emass, ip: "192.168.123.66" }
+
+    # ── Configure SSH for ops user ────────────────────────────────
+
+    - name: Create packer SSH config for enclave access
+      ansible.builtin.copy:
+        dest: "/home/{{ ops_user }}/.ssh/config"
+        owner: "{{ ops_user }}"
+        mode: "0600"
+        content: |
+          Host openbao sso tsa idm ato 192.168.123.*
+            User packer
+            IdentityFile {{ ato_iac }}/packer/packer_ecdsa
+            StrictHostKeyChecking accept-new
+
+    - name: Scan and accept SSH host keys for all enclave VMs
+      become_user: "{{ ops_user }}"
+      ansible.builtin.shell: >
+        ssh-keyscan -H 192.168.123.60 192.168.123.61 192.168.123.62
+        192.168.123.63 192.168.123.64 >> /home/{{ ops_user }}/.ssh/known_hosts 2>/dev/null
+      changed_when: true
+
+    # ── Ansible Vault password ────────────────────────────────────
+
+    - name: Create Ansible config directory
+      ansible.builtin.file:
+        path: "/home/{{ ops_user }}/.config/ansible"
+        state: directory
+        owner: "{{ ops_user }}"
+        mode: "0700"
+
+    - name: Copy Ansible Vault password
+      ansible.builtin.copy:
+        src: "{{ lookup('env', 'HOME') }}/.config/ansible/vault-pass"
+        dest: "/home/{{ ops_user }}/.config/ansible/vault-pass"
+        owner: "{{ ops_user }}"
+        mode: "0600"
+      no_log: true
+
+    # ── Nginx configuration ───────────────────────────────────────
+
+    - name: Configure Nginx for ATO server
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/ato.conf
+        mode: "0644"
+        content: |
+          server {
+              listen {{ nginx_port }};
+              server_name ato.optio-labs.com;
+
+              location / {
+                  root {{ ato_www }};
+                  index index.html;
+                  autoindex on;
+                  autoindex_format json;
+              }
+
+              location /evidence/ {
+                  alias {{ ato_evidence }}/;
+                  autoindex on;
+                  autoindex_format json;
+              }
+
+              location /repo/ {
+                  alias {{ ato_repo }}/;
+                  autoindex on;
+              }
+
+              location /stigs/ {
+                  alias {{ ato_stigs }}/;
+                  autoindex on;
+              }
+          }
+      notify: Restart nginx
+
+    - name: Remove default nginx server block
+      ansible.builtin.file:
+        path: /etc/nginx/conf.d/default.conf
+        state: absent
+      notify: Restart nginx
+
+    # ── ATO Dashboard ─────────────────────────────────────────────
+
+    - name: Create ATO dashboard
+      ansible.builtin.copy:
+        dest: "{{ ato_www }}/index.html"
+        mode: "0644"
+        content: |
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <title>Optio Labs — cATOaaS Evidence Server</title>
+            <style>
+              body { font-family: monospace; background: #1a1a2e; color: #e0e0e0; margin: 40px; }
+              h1 { color: #00ff88; }
+              h2 { color: #00aaff; margin-top: 30px; }
+              a { color: #00ccff; text-decoration: none; }
+              a:hover { text-decoration: underline; }
+              .card { background: #16213e; padding: 20px; margin: 10px 0; border-radius: 8px; border-left: 4px solid #00ff88; }
+              .status { color: #00ff88; font-weight: bold; }
+              table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+              th, td { text-align: left; padding: 8px; border-bottom: 1px solid #333; }
+              th { color: #00aaff; }
+              .ops { color: #ff8800; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <h1>Optio Labs — cATOaaS Evidence Server</h1>
+            <p>Enclave: 192.168.123.0/24 | IL6 POC | <span class="ops">Ops Node</span></p>
+
+            <h2>Enclave VMs</h2>
+            <div class="card">
+              <table>
+                <tr><th>VM</th><th>IP</th><th>Role</th><th>Status</th></tr>
+                <tr><td>openbao</td><td>192.168.123.61</td><td>Secrets Manager + Root CA</td><td class="status">ACTIVE</td></tr>
+                <tr><td>sso</td><td>192.168.123.62</td><td>Keycloak SSO/OIDC</td><td class="status">ACTIVE</td></tr>
+                <tr><td>tsa</td><td>192.168.123.63</td><td>TPM Attestation</td><td class="status">ACTIVE</td></tr>
+                <tr><td>idm</td><td>192.168.123.60</td><td>FreeIPA Identity</td><td class="status">ACTIVE</td></tr>
+                <tr><td>ato</td><td>192.168.123.64</td><td>ATO Ops + Evidence</td><td class="ops">OPS NODE</td></tr>
+              </table>
+            </div>
+
+            <h2>Ops Commands (run from ATO VM)</h2>
+            <div class="card">
+              <table>
+                <tr><th>Command</th><th>Description</th></tr>
+                <tr><td>make test</td><td>Smoke test all enclave VMs</td></tr>
+                <tr><td>make oscap</td><td>OpenSCAP STIG scan (baseline)</td></tr>
+                <tr><td>make oscap-disa</td><td>Official DISA XCCDF scan (quarterly)</td></tr>
+                <tr><td>make harden</td><td>Apply STIG hardening</td></tr>
+                <tr><td>make ato-bundle</td><td>Generate NIST evidence package</td></tr>
+                <tr><td>make sync-ato</td><td>Push evidence to dashboard</td></tr>
+              </table>
+            </div>
+
+            <h2>Evidence</h2>
+            <div class="card">
+              <ul>
+                <li><a href="/evidence/builds/">Build Artifacts</a> — manifests, SBOMs, signatures</li>
+                <li><a href="/evidence/scans/">Scan Results</a> — OpenSCAP, Trivy, ClamAV</li>
+                <li><a href="/evidence/checklists/">STIG Checklists</a> — .ckl / .cklb for eMASS</li>
+                <li><a href="/evidence/reports/">Reports</a> — HTML, CSV for ISSO review</li>
+              </ul>
+            </div>
+
+            <h2>Resources</h2>
+            <div class="card">
+              <ul>
+                <li><a href="/repo/">RPM Package Mirror</a> — air-gap ready</li>
+                <li><a href="/stigs/">DISA STIGs</a> — XML benchmarks + checklists</li>
+              </ul>
+            </div>
+
+            <h2>NIST SP 800-53 Controls</h2>
+            <div class="card">
+              <table>
+                <tr><th>Control</th><th>Title</th><th>Evidence</th></tr>
+                <tr><td>CM-2</td><td>Baseline Configuration</td><td><a href="/evidence/builds/">build-manifest.json</a></td></tr>
+                <tr><td>CM-3</td><td>Change Control</td><td><a href="/evidence/builds/">deploy-manifests</a></td></tr>
+                <tr><td>CM-6</td><td>Configuration Settings</td><td><a href="/evidence/scans/">OpenSCAP STIG results</a></td></tr>
+                <tr><td>CM-7</td><td>Least Functionality</td><td><a href="/evidence/builds/">SBOM</a></td></tr>
+                <tr><td>RA-5</td><td>Vulnerability Scanning</td><td><a href="/evidence/scans/">Trivy CVE reports</a></td></tr>
+                <tr><td>SA-12</td><td>Supply Chain</td><td><a href="/evidence/builds/">SBOM + cosign signature</a></td></tr>
+                <tr><td>SI-2</td><td>Flaw Remediation</td><td><a href="/evidence/scans/">STIG + CVE results</a></td></tr>
+                <tr><td>SI-3</td><td>Malware Protection</td><td><a href="/evidence/scans/">ClamAV reports</a></td></tr>
+                <tr><td>CA-2</td><td>Control Assessments</td><td><a href="/evidence/reports/">STIG HTML reports</a></td></tr>
+                <tr><td>AU-2</td><td>Event Logging</td><td><a href="/evidence/builds/">Build + deploy logs</a></td></tr>
+              </table>
+            </div>
+
+            <p style="color:#666; margin-top:40px;">
+              cATOaaS v1.5.0 | Optio Labs | IaC Pipeline
+            </p>
+          </body>
+          </html>
+
+    # ── Evidence sync script ──────────────────────────────────────
+
+    - name: Create evidence sync script
+      ansible.builtin.copy:
+        dest: "{{ ato_home }}/sync-evidence.sh"
+        mode: "0750"
+        content: |
+          #!/bin/bash
+          # Sync evidence from IaC artifacts to web dashboard
+          set -euo pipefail
+          SRC="{{ ato_iac }}/artifacts"
+          DST="{{ ato_evidence }}"
+
+          echo "Syncing evidence to dashboard..."
+          if [ -d "${SRC}/builds" ]; then
+            rsync -av --include='*.json' --include='*.xml' --include='*.html' \
+              --include='*.txt' --include='*.log' --include='*/' --exclude='*' \
+              "${SRC}/builds/" "${DST}/builds/"
+          fi
+          echo "Evidence synced to: ${DST}/"
+          echo "Dashboard: http://ato.optio-labs.com:{{ nginx_port }}/"
+
+    # ── Enable and start Nginx ────────────────────────────────────
+
+    - name: Enable and start Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ── Firewall ──────────────────────────────────────────────────
+
+    - name: Allow Nginx port through firewalld
+      ansible.posix.firewalld:
+        port: "{{ nginx_port }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Allow SSH through firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── Verify ────────────────────────────────────────────────────
+
+    - name: Wait for Nginx to start
+      ansible.builtin.wait_for:
+        port: "{{ nginx_port }}"
+        delay: 5
+        timeout: 30
+
+    - name: Check ATO dashboard responds
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ nginx_port }}/"
+        status_code: 200
+      register: ato_health
+
+    - name: Verify SSH to enclave VMs
+      become_user: "{{ ops_user }}"
+      ansible.builtin.command: "ssh -o ConnectTimeout=5 -o BatchMode=yes {{ item }} hostname"
+      loop:
+        - openbao
+        - sso
+        - tsa
+        - idm
+      register: ssh_tests
+      changed_when: false
+      failed_when: false
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          ATO Ops Node + Evidence Server configured:
+            Dashboard:   http://192.168.123.64:{{ nginx_port }}/
+            Evidence:    http://192.168.123.64:{{ nginx_port }}/evidence/
+            STIGs:       {{ ato_stigs }}/
+            IaC:         {{ ato_iac }}/
+            Ops user:    {{ ops_user }}
+
+          SSH to enclave VMs:
+          {% for result in ssh_tests.results %}
+            {{ result.item }}: {{ 'OK (' + result.stdout + ')' if result.rc == 0 else 'FAIL' }}
+          {% endfor %}
+
+          Run ops from ATO VM:
+            ssh ato
+            cd {{ ato_iac }}
+            make test
+            make oscap
+            make harden
+            make ato-bundle
+
+  handlers:
+    - name: Restart nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted

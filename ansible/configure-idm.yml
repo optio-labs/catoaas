@@ -1,0 +1,228 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-idm.yml — Install FreeIPA Identity Management on IDM VM
+#
+# Usage:
+#   make configure-idm
+#
+# Installs:
+#   - FreeIPA server (LDAP, Kerberos, DNS, Dogtag CA)
+#   - Realm: OPTIO-LABS.COM
+#   - Domain: optio-labs.com
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure FreeIPA Identity Management
+  hosts: idm
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    ipa_realm: OPTIO-LABS.COM
+    ipa_domain: optio-labs.com
+    ipa_hostname: idm.optio-labs.com
+    ipa_ip: 192.168.123.60
+    ipa_ds_password: "DirectoryManager2026!"
+    ipa_admin_password: "IpaAdmin2026!"
+
+  tasks:
+    # ── DNS + Firewall ────────────────────────────────────────────
+
+    - name: Check if DNS is working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure network if needed
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Set DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - "firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent"
+            - "firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent"
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network
+          ansible.builtin.wait_for_connection:
+            delay: 15
+            timeout: 60
+
+    # ── Ansible tmp fix ───────────────────────────────────────────
+
+    - name: Fix Ansible tmp directory permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - /var/tmp/.ansible
+        - /var/tmp/.ansible/tmp
+
+    # ── Hostname + /etc/hosts ─────────────────────────────────────
+
+    - name: Set hostname
+      ansible.builtin.hostname:
+        name: "{{ ipa_hostname }}"
+
+    - name: Remove hostname from localhost line
+      ansible.builtin.replace:
+        path: /etc/hosts
+        regexp: '(127\.0\.0\.1.*)(\s+{{ ipa_hostname }})'
+        replace: '\1'
+
+    - name: Remove any existing IDM host entries
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: ".*{{ ipa_hostname }}.*"
+        state: absent
+
+    - name: Add correct IDM host entry (must be BEFORE localhost)
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        insertbefore: "^127\\.0\\.0\\.1"
+        line: "{{ ipa_ip }} {{ ipa_hostname }} idm"
+        state: present
+
+    - name: Verify hostname does not resolve to localhost
+      ansible.builtin.command: python3 -c "import socket; print(socket.gethostbyname('{{ ipa_hostname }}'))"
+      register: resolve_check
+      changed_when: false
+
+    - name: Assert hostname resolves to correct IP
+      ansible.builtin.assert:
+        that: resolve_check.stdout == ipa_ip
+        fail_msg: "{{ ipa_hostname }} resolves to {{ resolve_check.stdout }}, expected {{ ipa_ip }}"
+        success_msg: "{{ ipa_hostname }} resolves to {{ ipa_ip }}"
+
+    - name: Verify FQDN resolves
+      ansible.builtin.command: "hostname -f"
+      register: fqdn_check
+      changed_when: false
+
+    - name: Assert FQDN is correct
+      ansible.builtin.assert:
+        that: fqdn_check.stdout == ipa_hostname
+        fail_msg: "FQDN is {{ fqdn_check.stdout }}, expected {{ ipa_hostname }}"
+        success_msg: "FQDN: {{ fqdn_check.stdout }}"
+
+    # ── Install FreeIPA packages ──────────────────────────────────
+
+    - name: Check if FreeIPA is already installed
+      ansible.builtin.command: ipa --version
+      register: ipa_installed
+      changed_when: false
+      failed_when: false
+
+    - name: Install FreeIPA server packages
+      ansible.builtin.dnf:
+        name:
+          - ipa-server
+          - ipa-server-dns
+        state: present
+      when: ipa_installed.rc != 0
+
+    # ── Open firewall ports ───────────────────────────────────────
+
+    - name: Allow FreeIPA services through firewalld
+      ansible.posix.firewalld:
+        service: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      loop:
+        - freeipa-ldap
+        - freeipa-ldaps
+        - freeipa-replication
+        - freeipa-4
+        - dns
+        - ntp
+        - ssh
+        - http
+        - https
+        - kerberos
+        - kpasswd
+        - ldap
+        - ldaps
+
+    # ── Install FreeIPA server ────────────────────────────────────
+
+    - name: Check if FreeIPA is configured
+      ansible.builtin.stat:
+        path: /etc/ipa/default.conf
+      register: ipa_configured
+
+    - name: Install FreeIPA server (unattended)
+      ansible.builtin.command: >
+        ipa-server-install
+        --unattended
+        --realm={{ ipa_realm }}
+        --domain={{ ipa_domain }}
+        --hostname={{ ipa_hostname }}
+        --ip-address={{ ipa_ip }}
+        --ds-password={{ ipa_ds_password }}
+        --admin-password={{ ipa_admin_password }}
+        --setup-dns
+        --allow-zone-overlap
+        --no-forwarders
+        --no-ntp
+        --no-host-dns
+      when: not ipa_configured.stat.exists
+      register: ipa_install
+      timeout: 1800
+
+    - name: Display FreeIPA install output
+      ansible.builtin.debug:
+        msg: "{{ ipa_install.stdout_lines | default(['Already configured']) }}"
+      when: ipa_install is defined and ipa_install.stdout_lines is defined
+
+    # ── Verify ────────────────────────────────────────────────────
+
+    - name: Verify FreeIPA is running
+      ansible.builtin.command: ipactl status
+      register: ipa_status
+      changed_when: false
+
+    - name: Display FreeIPA status
+      ansible.builtin.debug:
+        msg: "{{ ipa_status.stdout_lines }}"
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          FreeIPA Identity Management configured:
+            Realm:     {{ ipa_realm }}
+            Domain:    {{ ipa_domain }}
+            Hostname:  {{ ipa_hostname }}
+            IP:        {{ ipa_ip }}
+            Admin:     admin / {{ ipa_admin_password }}
+            Web UI:    https://{{ ipa_hostname }}/ipa/ui/
+            DNS:       integrated
+
+          Next steps:
+            1. Add enclave hosts: ipa host-add openbao.optio-labs.com
+            2. Add users: ipa user-add jmayers
+            3. Configure Keycloak LDAP federation to this server
+            4. Enroll VMs: ipa-client-install on each enclave VM

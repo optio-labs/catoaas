@@ -1,0 +1,521 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# configure-sso-federation.yml — Wire FreeIPA → Keycloak → OpenBao
+#
+# Usage:
+#   make configure-sso-federation
+#
+# Stage 1: Username/Password SSO
+#   1. Create test user in FreeIPA
+#   2. Configure Keycloak LDAP federation to FreeIPA
+#   3. Create Keycloak realm for optio-labs
+#   4. Create OIDC client for OpenBao
+#   5. Configure OpenBao OIDC auth method
+#
+# ═══════════════════════════════════════════════════════════════════
+
+# ══════════════════════════════════════════════════════════════
+# PLAY 1: Create test user in FreeIPA
+# ══════════════════════════════════════════════════════════════
+
+- name: "Stage 1/3: Configure FreeIPA test users"
+  hosts: idm
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    ipa_admin_pass: "IpaAdmin2026!"
+    test_users:
+      - uid: jmayers
+        first: Jay
+        last: Mayers
+        email: jay.mayers@optio-labs.com
+        password: "TestUser2026!"
+        employeenumber: "1234567890"
+      - uid: isso
+        first: ISSO
+        last: Auditor
+        email: isso@optio-labs.com
+        password: "TestISSO2026!"
+        employeenumber: "0987654321"
+
+  tasks:
+    - name: Obtain Kerberos ticket
+      ansible.builtin.shell: echo "{{ ipa_admin_pass }}" | kinit admin
+      changed_when: false
+
+    - name: Create test users in FreeIPA
+      ansible.builtin.shell: |
+        ipa user-show {{ item.uid }} 2>/dev/null && echo "exists" || \
+        ipa user-add {{ item.uid }} \
+          --first={{ item.first }} \
+          --last={{ item.last }} \
+          --email={{ item.email }} \
+          --password <<< "{{ item.password }}" \
+          --setattr=employeenumber={{ item.employeenumber }}
+      loop: "{{ test_users }}"
+      loop_control:
+        label: "{{ item.uid }}"
+      changed_when: false
+
+    - name: Create enclave-admins group
+      ansible.builtin.shell: |
+        ipa group-show enclave-admins 2>/dev/null && echo "exists" || \
+        ipa group-add enclave-admins --desc="Enclave administrators"
+      changed_when: false
+
+    - name: Create isso-auditors group
+      ansible.builtin.shell: |
+        ipa group-show isso-auditors 2>/dev/null && echo "exists" || \
+        ipa group-add isso-auditors --desc="ISSO auditors (read-only)"
+      changed_when: false
+
+    - name: Add jmayers to enclave-admins
+      ansible.builtin.shell: |
+        ipa group-add-member enclave-admins --users=jmayers 2>/dev/null || true
+      changed_when: false
+
+    - name: Add isso to isso-auditors
+      ansible.builtin.shell: |
+        ipa group-add-member isso-auditors --users=isso 2>/dev/null || true
+      changed_when: false
+
+    - name: Destroy Kerberos ticket
+      ansible.builtin.command: kdestroy
+      changed_when: false
+
+    - name: FreeIPA users configured
+      ansible.builtin.debug:
+        msg: |
+          FreeIPA users:
+            jmayers (enclave-admins) — EDIPI: 1234567890
+            isso (isso-auditors) — EDIPI: 0987654321
+          LDAP: ldap://idm.optio-labs.com:389
+          Base DN: cn=users,cn=accounts,dc=optio-labs,dc=com
+
+# ══════════════════════════════════════════════════════════════
+# PLAY 2: Configure Keycloak realm + LDAP federation
+# ══════════════════════════════════════════════════════════════
+
+- name: "Stage 2/3: Configure Keycloak LDAP federation"
+  hosts: sso
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    keycloak_url: "http://127.0.0.1:8080"
+    keycloak_admin: admin
+    keycloak_admin_pass: "admin-change-me"
+    realm_name: optio-labs
+    idm_host: idm.optio-labs.com
+    idm_bind_dn: "uid=admin,cn=users,cn=accounts,dc=optio-labs,dc=com"
+    idm_bind_pass: "IpaAdmin2026!"
+    idm_base_dn: "cn=users,cn=accounts,dc=optio-labs,dc=com"
+    openbao_host: "192.168.123.61"
+
+  tasks:
+    - name: Add IDM hostname to SSO /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: ".*idm.optio-labs.com.*"
+        line: "192.168.123.60 idm.optio-labs.com idm"
+        state: present
+
+    - name: Add OpenBao hostname to SSO /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: ".*openbao.*"
+        line: "192.168.123.61 openbao"
+        state: present
+
+    - name: Get Keycloak admin token
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/realms/master/protocol/openid-connect/token"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          grant_type: password
+          client_id: admin-cli
+          username: "{{ keycloak_admin }}"
+          password: "{{ keycloak_admin_pass }}"
+      register: kc_token
+
+    - name: Set token variable
+      ansible.builtin.set_fact:
+        kc_auth: "Bearer {{ kc_token.json.access_token }}"
+
+    # ── Create realm ──────────────────────────────────────────
+
+    - name: Check if realm exists
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}"
+        method: GET
+        headers:
+          Authorization: "{{ kc_auth }}"
+        status_code: [200, 404]
+      register: realm_check
+
+    - name: Create optio-labs realm
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms"
+        method: POST
+        headers:
+          Authorization: "{{ kc_auth }}"
+          Content-Type: application/json
+        body_format: json
+        body:
+          realm: "{{ realm_name }}"
+          enabled: true
+          displayName: "Optio Labs Enclave"
+          loginWithEmailAllowed: true
+          duplicateEmailsAllowed: false
+          sslRequired: "none"
+        status_code: [201, 409]
+      when: realm_check.status == 404
+
+    # ── Configure LDAP federation to FreeIPA ──────────────────
+
+    - name: Check if LDAP federation exists
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/components?type=org.keycloak.storage.UserStorageProvider"
+        method: GET
+        headers:
+          Authorization: "{{ kc_auth }}"
+      register: federation_check
+
+    - name: Configure LDAP user federation to FreeIPA
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/components"
+        method: POST
+        headers:
+          Authorization: "{{ kc_auth }}"
+          Content-Type: application/json
+        body_format: json
+        body:
+          name: "FreeIPA"
+          providerId: "ldap"
+          providerType: "org.keycloak.storage.UserStorageProvider"
+          config:
+            vendor: ["rhds"]
+            connectionUrl: ["ldap://{{ idm_host }}:389"]
+            bindDn: ["{{ idm_bind_dn }}"]
+            bindCredential: ["{{ idm_bind_pass }}"]
+            usersDn: ["{{ idm_base_dn }}"]
+            userObjectClasses: ["inetOrgPerson, organizationalPerson"]
+            usernameLDAPAttribute: ["uid"]
+            rdnLDAPAttribute: ["uid"]
+            uuidLDAPAttribute: ["ipaUniqueID"]
+            editMode: ["READ_ONLY"]
+            syncRegistrations: ["false"]
+            importEnabled: ["true"]
+            batchSizeForSync: ["1000"]
+            fullSyncPeriod: ["-1"]
+            changedSyncPeriod: ["60"]
+            searchScope: ["2"]
+            pagination: ["true"]
+            connectionPooling: ["true"]
+            startTls: ["false"]
+            trustEmail: ["true"]
+        status_code: [201, 409]
+      when: federation_check.json | length == 0
+
+    - name: Sync FreeIPA users to Keycloak
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/user-storage/{{ item.id }}/sync?action=triggerFullSync"
+        method: POST
+        headers:
+          Authorization: "{{ kc_auth }}"
+        status_code: [200]
+      loop: "{{ federation_check.json }}"
+      loop_control:
+        label: "{{ item.name | default('FreeIPA') }}"
+      when: federation_check.json | length > 0
+
+    # ── Create OIDC client for OpenBao ────────────────────────
+
+    - name: Check if OpenBao client exists
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/clients?clientId=openbao"
+        method: GET
+        headers:
+          Authorization: "{{ kc_auth }}"
+      register: bao_client_check
+
+    - name: Create OpenBao OIDC client
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/clients"
+        method: POST
+        headers:
+          Authorization: "{{ kc_auth }}"
+          Content-Type: application/json
+        body_format: json
+        body:
+          clientId: "openbao"
+          name: "OpenBao Secrets Manager"
+          enabled: true
+          protocol: "openid-connect"
+          publicClient: false
+          directAccessGrantsEnabled: true
+          standardFlowEnabled: true
+          serviceAccountsEnabled: true
+          redirectUris:
+            - "http://{{ openbao_host }}:8200/ui/vault/auth/oidc/oidc/callback"
+            - "http://{{ openbao_host }}:8250/oidc/callback"
+            - "http://localhost:8250/oidc/callback"
+          webOrigins:
+            - "http://{{ openbao_host }}:8200"
+            - "http://localhost:8200"
+        status_code: [201, 409]
+      when: bao_client_check.json | length == 0
+      register: bao_client_created
+
+    - name: Get OpenBao client details
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/clients?clientId=openbao"
+        method: GET
+        headers:
+          Authorization: "{{ kc_auth }}"
+      register: bao_client
+
+    - name: Get OpenBao client secret
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/clients/{{ bao_client.json[0].id }}/client-secret"
+        method: GET
+        headers:
+          Authorization: "{{ kc_auth }}"
+      register: bao_client_secret
+      when: bao_client.json | length > 0
+
+    - name: Add groups mapper to OpenBao client
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ realm_name }}/clients/{{ bao_client.json[0].id }}/protocol-mappers/models"
+        method: POST
+        headers:
+          Authorization: "{{ kc_auth }}"
+          Content-Type: application/json
+        body_format: json
+        body:
+          name: "groups"
+          protocol: "openid-connect"
+          protocolMapper: "oidc-group-membership-mapper"
+          config:
+            "full.path": "false"
+            "id.token.claim": "true"
+            "access.token.claim": "true"
+            "userinfo.token.claim": "true"
+            "claim.name": "groups"
+        status_code: [201, 409]
+
+    - name: Save OIDC config for OpenBao
+      ansible.builtin.copy:
+        dest: /tmp/openbao-oidc-config.json
+        mode: "0600"
+        content: |
+          {
+            "keycloak_url": "{{ keycloak_url }}",
+            "realm": "{{ realm_name }}",
+            "client_id": "openbao",
+            "client_secret": "{{ bao_client_secret.json.value | default('not-available') }}",
+            "issuer": "{{ keycloak_url }}/realms/{{ realm_name }}",
+            "discovery_url": "{{ keycloak_url }}/realms/{{ realm_name }}/.well-known/openid-configuration"
+          }
+
+    - name: Keycloak federation configured
+      ansible.builtin.debug:
+        msg: |
+          Keycloak SSO configured:
+            Realm:         {{ realm_name }}
+            LDAP:          FreeIPA ({{ idm_host }})
+            OpenBao Client: openbao
+            Client Secret:  {{ bao_client_secret.json.value | default('check /tmp/openbao-oidc-config.json') }}
+            OIDC Issuer:   {{ keycloak_url }}/realms/{{ realm_name }}
+
+# ══════════════════════════════════════════════════════════════
+# PLAY 3: Configure OpenBao OIDC auth method
+# ══════════════════════════════════════════════════════════════
+
+- name: "Stage 3/3: Configure OpenBao OIDC auth"
+  hosts: openbao
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    bao_addr: "http://127.0.0.1:8200"
+    keycloak_url: "http://192.168.123.62:8080"
+    realm_name: optio-labs
+
+  tasks:
+    - name: Check if OpenBao is unsealed
+      ansible.builtin.command: bao status -address={{ bao_addr }} -format=json
+      register: bao_status
+      changed_when: false
+      failed_when: false
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+
+    - name: Check OpenBao seal status
+      ansible.builtin.assert:
+        that: bao_status.rc == 0
+        fail_msg: "OpenBao is sealed or down. Unseal first: bao operator unseal"
+        success_msg: "OpenBao is unsealed and ready"
+
+    - name: Read OIDC config from Keycloak setup
+      ansible.builtin.slurp:
+        src: /tmp/openbao-oidc-config.json
+      register: oidc_config_raw
+      delegate_to: sso
+
+    - name: Parse OIDC config
+      ansible.builtin.set_fact:
+        oidc_config: "{{ oidc_config_raw.content | b64decode | from_json }}"
+
+    - name: Read BAO_TOKEN from .env
+      ansible.builtin.shell: grep BAO_TOKEN /home/packer/.env 2>/dev/null | cut -d= -f2
+      register: bao_token_file
+      changed_when: false
+
+    - name: Set BAO_TOKEN
+      ansible.builtin.set_fact:
+        bao_token: "{{ bao_token_file.stdout }}"
+
+    - name: Check if OIDC auth is already enabled
+      ansible.builtin.command: bao auth list -format=json
+      register: auth_list
+      changed_when: false
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+
+    - name: Enable OIDC auth method
+      ansible.builtin.command: bao auth enable oidc
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+      when: "'oidc/' not in auth_list.stdout"
+      failed_when: false
+
+    - name: Configure OIDC auth
+      ansible.builtin.command: >
+        bao write auth/oidc/config
+        oidc_discovery_url="{{ keycloak_url }}/realms/{{ realm_name }}"
+        oidc_client_id="openbao"
+        oidc_client_secret="{{ oidc_config.client_secret }}"
+        default_role="enclave-user"
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+
+    - name: Create enclave-admin policy
+      ansible.builtin.copy:
+        dest: /tmp/enclave-admin-policy.hcl
+        content: |
+          # Enclave admin — full access to secrets
+          path "secret/*" {
+            capabilities = ["create", "read", "update", "delete", "list"]
+          }
+          path "pki/*" {
+            capabilities = ["create", "read", "update", "delete", "list"]
+          }
+          path "auth/*" {
+            capabilities = ["read", "list"]
+          }
+          path "sys/health" {
+            capabilities = ["read"]
+          }
+
+    - name: Create isso-auditor policy
+      ansible.builtin.copy:
+        dest: /tmp/isso-auditor-policy.hcl
+        content: |
+          # ISSO auditor — read-only access
+          path "secret/data/*" {
+            capabilities = ["read", "list"]
+          }
+          path "sys/health" {
+            capabilities = ["read"]
+          }
+          path "sys/audit" {
+            capabilities = ["read", "list"]
+          }
+
+    - name: Write enclave-admin policy
+      ansible.builtin.command: bao policy write enclave-admin /tmp/enclave-admin-policy.hcl
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+
+    - name: Write isso-auditor policy
+      ansible.builtin.command: bao policy write isso-auditor /tmp/isso-auditor-policy.hcl
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+
+    - name: Create OIDC role for enclave users
+      ansible.builtin.command: >
+        bao write auth/oidc/role/enclave-user
+        bound_audiences="openbao"
+        allowed_redirect_uris="http://192.168.123.61:8200/ui/vault/auth/oidc/oidc/callback"
+        allowed_redirect_uris="http://192.168.123.61:8250/oidc/callback"
+        allowed_redirect_uris="http://localhost:8250/oidc/callback"
+        user_claim="preferred_username"
+        groups_claim="/groups"
+        policies="default,enclave-admin"
+        token_ttl="1h"
+        token_max_ttl="4h"
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+
+    - name: Map enclave-admins group to enclave-admin policy
+      ansible.builtin.command: >
+        bao write identity/group
+        name="enclave-admins"
+        policies="enclave-admin"
+        type="external"
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+      failed_when: false
+
+    - name: Map isso-auditors group to isso-auditor policy
+      ansible.builtin.command: >
+        bao write identity/group
+        name="isso-auditors"
+        policies="isso-auditor"
+        type="external"
+      environment:
+        BAO_ADDR: "{{ bao_addr }}"
+        BAO_TOKEN: "{{ bao_token }}"
+      failed_when: false
+
+    - name: Clean up policy files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/enclave-admin-policy.hcl
+        - /tmp/isso-auditor-policy.hcl
+
+    - name: SSO federation complete
+      ansible.builtin.debug:
+        msg: |
+          SSO Auth Chain configured:
+            FreeIPA → Keycloak → OpenBao
+
+          Test login flow:
+            1. Browser: http://192.168.123.61:8200/ui
+               Select "OIDC" method → redirects to Keycloak
+               Login as: jmayers / TestUser2026!
+               → returns to OpenBao with enclave-admin policy
+
+            2. CLI:
+               bao login -method=oidc role=enclave-user
+               → opens browser for Keycloak login
+
+          Users:
+            jmayers (enclave-admins) → enclave-admin policy (full access)
+            isso (isso-auditors) → isso-auditor policy (read-only)
+
+          OIDC Config:
+            Issuer:  {{ keycloak_url }}/realms/{{ realm_name }}
+            Client:  openbao

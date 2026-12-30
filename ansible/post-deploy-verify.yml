@@ -1,0 +1,203 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# post-deploy-verify.yml — Verify STIG + TPM on deployed enclave VMs
+#
+# Run after Terraform apply to confirm:
+#   1. vTPM 2.0 is present and functional
+#   2. STIG partitions are mounted correctly
+#   3. OpenSCAP baseline passes
+#   4. AIDE database is initialized
+#   5. Measured boot PCRs are populated
+#
+# Usage:
+#   ANSIBLE_REMOTE_TMP=/var/tmp/.ansible/tmp \
+#   ansible-playbook -i inventory/libvirt.yml post-deploy-verify.yml
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Post-deploy verification — STIG + TPM attestation
+  hosts: all
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    verify_failed: false
+
+  tasks:
+    # ── TPM 2.0 Verification ───────────────────────────────────────
+
+    - name: Check TPM device exists
+      ansible.builtin.stat:
+        path: /dev/tpm0
+      register: tpm_device
+
+    - name: Verify TPM device is present
+      ansible.builtin.assert:
+        that: tpm_device.stat.exists
+        fail_msg: "FAIL: /dev/tpm0 not found — vTPM not attached"
+        success_msg: "PASS: /dev/tpm0 present"
+
+    - name: Check TPM resource manager exists
+      ansible.builtin.stat:
+        path: /dev/tpmrm0
+      register: tpmrm_device
+
+    - name: Verify TPM resource manager
+      ansible.builtin.assert:
+        that: tpmrm_device.stat.exists
+        fail_msg: "FAIL: /dev/tpmrm0 not found"
+        success_msg: "PASS: /dev/tpmrm0 present"
+
+    - name: Install tpm2-tools if not present
+      ansible.builtin.dnf:
+        name: tpm2-tools
+        state: present
+
+    - name: Read TPM PCR bank (measured boot values)
+      ansible.builtin.command:
+        cmd: tpm2_pcrread sha256:0,1,2,3,4,5,6,7
+      register: pcr_values
+      changed_when: false
+
+    - name: Display PCR values
+      ansible.builtin.debug:
+        msg: "{{ pcr_values.stdout_lines }}"
+
+    - name: Verify PCRs are not all zeros (boot was measured)
+      ansible.builtin.assert:
+        that: >-
+          '0x0000000000000000000000000000000000000000000000000000000000000000'
+          not in pcr_values.stdout
+        fail_msg: "FAIL: PCR values are all zeros — boot was not measured"
+        success_msg: "PASS: PCR values populated — measured boot active"
+
+    # ── STIG Partition Verification ────────────────────────────────
+
+    - name: Verify STIG-required mount points exist
+      ansible.builtin.command:
+        cmd: "findmnt --noheadings --output TARGET {{ item }}"
+      loop:
+        - /home
+        - /tmp
+        - /var
+        - /var/tmp
+        - /var/log
+        - /var/log/audit
+        - /opt
+      register: mounts
+      changed_when: false
+
+    - name: Verify /tmp has noexec
+      ansible.builtin.command:
+        cmd: findmnt --noheadings --output OPTIONS /tmp
+      register: tmp_opts
+      changed_when: false
+
+    - name: Assert /tmp is noexec
+      ansible.builtin.assert:
+        that: "'noexec' in tmp_opts.stdout"
+        fail_msg: "FAIL: /tmp is not mounted noexec"
+        success_msg: "PASS: /tmp is noexec"
+
+    - name: Verify /var/tmp has noexec
+      ansible.builtin.command:
+        cmd: findmnt --noheadings --output OPTIONS /var/tmp
+      register: vartmp_opts
+      changed_when: false
+
+    - name: Assert /var/tmp is noexec
+      ansible.builtin.assert:
+        that: "'noexec' in vartmp_opts.stdout"
+        fail_msg: "FAIL: /var/tmp is not mounted noexec"
+        success_msg: "PASS: /var/tmp is noexec"
+
+    # ── SELinux Verification ──────────────────────────────────────
+
+    - name: Check SELinux mode
+      ansible.builtin.command:
+        cmd: getenforce
+      register: selinux_mode
+      changed_when: false
+
+    - name: Assert SELinux is enforcing
+      ansible.builtin.assert:
+        that: selinux_mode.stdout == "Enforcing"
+        fail_msg: "FAIL: SELinux is {{ selinux_mode.stdout }} — must be Enforcing"
+        success_msg: "PASS: SELinux is Enforcing"
+
+    - name: Check SELinux policy type
+      ansible.builtin.command:
+        cmd: sestatus
+      register: sestatus_output
+      changed_when: false
+
+    - name: Assert SELinux policy is targeted
+      ansible.builtin.assert:
+        that: "'targeted' in sestatus_output.stdout"
+        fail_msg: "FAIL: SELinux policy is not targeted"
+        success_msg: "PASS: SELinux policy is targeted"
+
+    - name: Check for SELinux denials
+      ansible.builtin.command:
+        cmd: ausearch -m avc -ts recent
+      register: selinux_denials
+      changed_when: false
+      failed_when: false
+
+    - name: Report SELinux denials
+      ansible.builtin.debug:
+        msg: "{{ 'No recent SELinux denials' if selinux_denials.rc != 0 else selinux_denials.stdout_lines | length | string + ' recent denial(s) — review with: ausearch -m avc -ts recent' }}"
+
+    # ── Service Verification ───────────────────────────────────────
+
+    - name: Check critical STIG services are running
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+      loop:
+        - auditd
+        - rsyslog
+        - firewalld
+        - chronyd
+        - sshd
+      register: services
+
+    - name: Verify services are active
+      ansible.builtin.assert:
+        that: item.status.ActiveState == "active"
+        fail_msg: "FAIL: {{ item.item }} is not running"
+        success_msg: "PASS: {{ item.item }} is running"
+      loop: "{{ services.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # ── AIDE Verification ──────────────────────────────────────────
+
+    - name: Check AIDE database exists
+      ansible.builtin.stat:
+        path: /var/lib/aide/aide.db.gz
+      register: aide_db
+
+    - name: Verify AIDE database
+      ansible.builtin.assert:
+        that: aide_db.stat.exists
+        fail_msg: "FAIL: AIDE database not found — run aide --init"
+        success_msg: "PASS: AIDE database present"
+
+    # ── Summary ────────────────────────────────────────────────────
+
+    - name: Verification summary
+      ansible.builtin.debug:
+        msg: |
+          ═══════════════════════════════════════════════
+          Post-Deploy Verification — {{ inventory_hostname }}
+          ═══════════════════════════════════════════════
+          TPM 2.0:          {{ 'PASS' if tpm_device.stat.exists else 'FAIL' }}
+          TPM RM:           {{ 'PASS' if tpmrm_device.stat.exists else 'FAIL' }}
+          Measured Boot:    {{ 'PASS' if '0x000000000000000000000000' not in pcr_values.stdout else 'FAIL' }}
+          SELinux:          {{ 'PASS' if selinux_mode.stdout == 'Enforcing' else 'FAIL' }} ({{ selinux_mode.stdout }})
+          SELinux Policy:   {{ 'PASS' if 'targeted' in sestatus_output.stdout else 'FAIL' }}
+          STIG Partitions:  {{ 'PASS' if mounts is not failed else 'FAIL' }}
+          /tmp noexec:      {{ 'PASS' if 'noexec' in tmp_opts.stdout else 'FAIL' }}
+          AIDE Database:    {{ 'PASS' if aide_db.stat.exists else 'FAIL' }}
+          Critical Services: auditd, rsyslog, firewalld, chronyd, sshd
+          ═══════════════════════════════════════════════

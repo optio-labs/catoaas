@@ -1,0 +1,239 @@
+---
+# ═══════════════════════════════════════════════════════════════════
+# site.yml — Day-2 configuration for enclave VMs
+#
+# Usage:
+#   make configure
+#
+# Installs and configures:
+#   - OpenBao (secrets manager) on openbao VM
+#   - ClamAV (if not already installed by pre-harden)
+#
+# ═══════════════════════════════════════════════════════════════════
+
+- name: Configure enclave VMs
+  hosts: enclave
+  become: true
+
+  vars:
+    ansible_remote_tmp: /var/tmp/.ansible/tmp
+    openbao_version: "2.7.4"
+    openbao_port: 8200
+    openbao_data_dir: /opt/openbao/data
+    openbao_config_dir: /etc/openbao
+    openbao_log_dir: /var/log/openbao
+    openbao_user: openbao
+    openbao_group: openbao
+
+  tasks:
+    # ── DNS + Firewall (only if not already configured) ─────────
+
+    - name: Check if DNS is already working
+      ansible.builtin.command: getent hosts google.com
+      register: dns_test
+      changed_when: false
+      failed_when: false
+
+    - name: Configure network (only if DNS is broken)
+      when: dns_test.rc != 0
+      block:
+        - name: Get active NIC device name
+          ansible.builtin.shell: nmcli -t -f DEVICE con show --active | grep -v lo | head -1
+          register: nm_device
+          changed_when: false
+
+        - name: Configure persistent DNS via NetworkManager
+          community.general.nmcli:
+            conn_name: "{{ nm_device.stdout }}"
+            type: ethernet
+            dns4:
+              - 8.8.8.8
+              - 8.8.4.4
+            state: present
+
+        - name: Move NIC to public zone
+          ansible.builtin.command: "{{ item }}"
+          loop:
+            - firewall-cmd --set-default-zone=public
+            - firewall-cmd --zone=public --change-interface={{ nm_device.stdout }} --permanent
+            - firewall-cmd --zone=drop --remove-interface={{ nm_device.stdout }} --permanent
+            - firewall-cmd --reload
+          changed_when: true
+
+        - name: Restart NetworkManager to apply DNS
+          ansible.builtin.systemd:
+            name: NetworkManager
+            state: restarted
+
+        - name: Wait for network to recover
+          ansible.builtin.wait_for_connection:
+            delay: 20
+            timeout: 90
+
+        - name: Allow SSH in public zone
+          ansible.posix.firewalld:
+            service: ssh
+            zone: public
+            permanent: true
+            immediate: true
+            state: enabled
+
+    # ── OpenBao Install ───────────────────────────────────────────
+
+    - name: Check if OpenBao is already installed
+      ansible.builtin.command: bao version
+      register: bao_installed
+      changed_when: false
+      failed_when: false
+
+    - name: Install OpenBao
+      when: bao_installed.rc != 0
+      block:
+        - name: Download OpenBao RPM from GitHub
+          ansible.builtin.get_url:
+            url: "https://github.com/openbao/openbao/releases/download/v{{ openbao_version }}/openbao_{{ openbao_version }}_linux_amd64.rpm"
+            dest: "/tmp/openbao_{{ openbao_version }}.rpm"
+            mode: "0644"
+
+        - name: Install OpenBao RPM
+          ansible.builtin.dnf:
+            name: "/tmp/openbao_{{ openbao_version }}.rpm"
+            state: present
+            disable_gpg_check: true
+
+        - name: Clean up RPM
+          ansible.builtin.file:
+            path: "/tmp/openbao_{{ openbao_version }}.rpm"
+            state: absent
+
+    - name: Create OpenBao directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default(openbao_user) }}"
+        group: "{{ item.group | default(openbao_group) }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ openbao_config_dir }}", mode: "0750" }
+        - { path: "{{ openbao_config_dir }}/tls", mode: "0750" }
+        - { path: "{{ openbao_data_dir }}", mode: "0750" }
+        - { path: "{{ openbao_log_dir }}", mode: "0750" }
+
+    # ── OpenBao Configuration ─────────────────────────────────────
+
+    - name: Write OpenBao configuration
+      ansible.builtin.copy:
+        dest: "{{ openbao_config_dir }}/openbao.hcl"
+        owner: "{{ openbao_user }}"
+        group: "{{ openbao_group }}"
+        mode: "0640"
+        content: |
+          ui           = true
+          api_addr     = "http://{{ ansible_default_ipv4.address | default('0.0.0.0') }}:{{ openbao_port }}"
+          cluster_addr = "http://{{ ansible_default_ipv4.address | default('0.0.0.0') }}:{{ openbao_port | int + 1 }}"
+
+          storage "raft" {
+            path    = "{{ openbao_data_dir }}"
+            node_id = "bao-{{ inventory_hostname }}"
+          }
+
+          listener "tcp" {
+            address     = "0.0.0.0:{{ openbao_port }}"
+            tls_disable = true
+          }
+
+          audit {
+            type = "file"
+            path = "audit/"
+            options = {
+              file_path = "{{ openbao_log_dir }}/audit.log"
+            }
+          }
+      notify: Restart openbao
+
+    # ── OpenBao Service ───────────────────────────────────────────
+
+    - name: Create OpenBao systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/openbao.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=OpenBao Secrets Manager
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ openbao_user }}
+          Group={{ openbao_group }}
+          ExecStart=/usr/bin/bao server -config={{ openbao_config_dir }}/openbao.hcl
+          Restart=on-failure
+          RestartSec=5
+          LimitNOFILE=65536
+          StandardOutput=append:{{ openbao_log_dir }}/openbao.log
+          StandardError=append:{{ openbao_log_dir }}/openbao.log
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart openbao
+
+    - name: Enable and start OpenBao
+      ansible.builtin.systemd:
+        name: openbao
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    # ── Firewall ──────────────────────────────────────────────────
+
+    - name: Allow OpenBao port through firewalld
+      ansible.posix.firewalld:
+        port: "{{ openbao_port }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Allow OpenBao cluster port through firewalld
+      ansible.posix.firewalld:
+        port: "{{ openbao_port | int + 1 }}/tcp"
+        permanent: true
+        immediate: true
+        state: enabled
+
+    # ── Verify ────────────────────────────────────────────────────
+
+    - name: Wait for OpenBao to start
+      ansible.builtin.wait_for:
+        port: "{{ openbao_port }}"
+        delay: 5
+        timeout: 30
+
+    - name: Check OpenBao status
+      ansible.builtin.command: bao status -address=http://127.0.0.1:{{ openbao_port }}
+      register: bao_status
+      changed_when: false
+      failed_when: false
+
+    - name: Configuration complete
+      ansible.builtin.debug:
+        msg: |
+          OpenBao installed and running:
+            Version:  {{ bao_installed.stdout | default('freshly installed') }}
+            Address:  http://{{ ansible_default_ipv4.address | default('192.168.123.61') }}:{{ openbao_port }}
+            Storage:  {{ openbao_data_dir }} (Raft)
+            Status:   {{ 'sealed (needs init)' if bao_status.rc == 2 else 'running' }}
+            Log:      {{ openbao_log_dir }}/openbao.log
+
+          Next steps:
+            1. Initialize:  bao operator init -address=http://192.168.123.61:8200
+            2. Unseal:      bao operator unseal (3 times with different keys)
+            3. Enable audit: bao audit enable file file_path={{ openbao_log_dir }}/audit.log
+            4. Enable KV:   bao secrets enable -path=secret kv-v2
+
+  handlers:
+    - name: Restart openbao
+      ansible.builtin.systemd:
+        name: openbao
+        state: restarted
+        daemon_reload: true
